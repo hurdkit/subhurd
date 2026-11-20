@@ -1,0 +1,32 @@
+#!/bin/bash
+# subhurd-del NAME: stop and delete a subhurd (05-scripts.md).
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+NAME=${1:-}
+[ -n "$NAME" ] || { echo "usage: subhurd-del NAME" >&2; exit 2; }
+DIR=$BASE/$NAME
+
+[ -d "$DIR" ] || { echo "subhurd-del: no such subhurd $NAME" >&2; exit 1; }
+SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
+
+TERM_GRACE=${SUBHURD_TERM_GRACE:-10}
+stop_pid () { # file: SIGTERM, then SIGKILL after grace
+  [ -f "$1" ] || return 0
+  PID=$(cat "$1")
+  kill -TERM "$PID" 2>/dev/null || return 0
+  for i in $(seq 1 $((TERM_GRACE * 2))); do
+    kill -0 "$PID" 2>/dev/null || return 0
+    sleep 0.5
+  done
+  kill -KILL "$PID" 2>/dev/null || true
+}
+
+stop_pid "$DIR/pids/splice"
+stop_pid "$DIR/pids/boot"
+
+# Let the proc server reap the subhurd tasks.
+sleep 2
+
+rm -rf "$DIR"
+[ -n "${SLOT:-}" ] && rmdir "$BASE/.slots/$SLOT" 2>/dev/null || true
+echo "subhurd $NAME deleted"

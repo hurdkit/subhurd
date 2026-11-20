@@ -1,0 +1,74 @@
+#!/bin/bash
+# subhurd-add NAME [--ip IP] [--port PORT]: create and start a persistent
+# subhurd (05-scripts.md).  Idempotent: an existing running NAME reports
+# its port; an existing stopped NAME is started, not recreated.
+set -e
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+NAME=
+IP=
+PORT=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ip) IP=$2; shift 2 ;;
+    --port) PORT=$2; shift 2 ;;
+    -*) echo "usage: subhurd-add NAME [--ip IP] [--port PORT]" >&2; exit 2 ;;
+    *) NAME=$1; shift ;;
+  esac
+done
+case "$NAME" in
+  ''|*[!a-z0-9-]*|-*|*-) echo "subhurd-add: bad NAME: $NAME" >&2; exit 2 ;;
+esac
+
+DIR=$BASE/$NAME
+
+if [ -d "$DIR" ]; then
+  if [ -f "$DIR/pids/boot" ] && kill -0 "$(cat "$DIR/pids/boot")" 2>/dev/null; then
+    echo "$NAME already running: ssh -p $(awk '/^port /{print $2}' "$DIR/config") localhost"
+    exit 0
+  fi
+  # Existing stopped record: start it, do not recreate it.
+  SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
+  IP=$(awk '/^ip /{print $2}' "$DIR/config")
+  PORT=$(awk '/^port /{print $2}' "$DIR/config")
+else
+  # Claim the lowest free slot: mkdir is atomic, so two concurrent
+  # managers cannot take the same slot.  Slots 1..MAXSLOTS map to mux
+  # interface eth0m/<slot>, IP 10.0.2.(slot+10), port 2200+slot.
+  MAXSLOTS=${SUBHURD_MAXSLOTS:-63}
+  case "$MAXSLOTS" in
+    ''|*[!0-9]*) echo "subhurd-add: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2 ;;
+  esac
+  [ "$MAXSLOTS" -ge 1 ] 2>/dev/null || { echo "subhurd-add: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2; }
+  SLOT=
+  for i in $(seq 1 "$MAXSLOTS"); do
+    if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; break; fi
+  done
+  [ "$SLOT" ] || { echo "subhurd-add: no free slots (1..$MAXSLOTS exhausted); remove unused subhurds or stale slot dirs under $BASE/.slots" >&2; exit 1; }
+  IP=${IP:-10.0.2.$((SLOT + 10))}
+  PORT=${PORT:-$((2200 + SLOT))}
+  mkdir -p "$DIR/pids"
+  printf 'name %s\nslot %s\nip %s\nmux eth0m/%s\nport %s\nmode persistent\ncreated %s\n' \
+    "$NAME" "$SLOT" "$IP" "$SLOT" "$PORT" "$(date +%s)" > "$DIR/config"
+fi
+
+# The splice row connects per client connection, so subhurd reboots are
+# tolerated; 127.0.0.1:PORT -> IP:22.
+$BASE/bin/tcpsplice -l 127.0.0.1:$PORT $IP:22 &
+echo $! > "$DIR/pids/splice"
+
+# The delta store initializes root.delta itself on first open.
+$BASE/bin/subhurd-boot "$NAME" "$SLOT" "$IP" &
+echo $! > "$DIR/pids/boot"
+
+SSH_TIMEOUT=${SUBHURD_SSH_TIMEOUT:-120}
+# Poll until sshd answers.
+for i in $(seq 1 "$SSH_TIMEOUT"); do
+  if timeout 2 bash -c "exec 3<>/dev/tcp/$IP/22" 2>/dev/null; then
+    echo "ssh -p $PORT localhost"
+    exit 0
+  fi
+  sleep 1
+done
+echo "subhurd-add: $NAME sshd never answered; run subhurd-del $NAME" >&2
+exit 1

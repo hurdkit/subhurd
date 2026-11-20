@@ -1,0 +1,28 @@
+#!/bin/bash
+# subhurd-list: directory listing plus config cats (05-scripts.md).
+# There is no registry: the directories are the record.  A row is stale
+# when its pids/splice (or pids/boot) is dead.
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+printf '%-16s %-12s %-4s %-8s %-40s %-6s %s\n' \
+  NAME IP SLOT DELTA-KIB PORT MODE STATE
+for d in $BASE/*/; do
+  [ -f "$d/config" ] || continue
+  NAME=${d%/}; NAME=${NAME##*/}
+  [ "$NAME" = bin ] && continue
+  IP=$(awk '/^ip /{print $2}' "$d/config")
+  SLOT=$(awk '/^slot /{print $2}' "$d/config")
+  PORT=$(awk '/^port /{print $2}' "$d/config")
+  MODE=$(awk '/^mode /{print $2}' "$d/config")
+  KIB=$(du -sk "$d/root.delta" 2>/dev/null | cut -f1)
+  STATE=
+  if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot")" 2>/dev/null; then
+    STATE=running
+  elif [ -f "$d/pids/splice" ] && kill -0 "$(cat "$d/pids/splice")" 2>/dev/null; then
+    STATE=running
+  else
+    STATE=stale
+  fi
+  printf '%-16s %-12s %-4s %-8s %-40s %-6s %s\n' \
+    "$NAME" "$IP" "$SLOT" "${KIB:-0}" "$PORT" "$MODE" "$STATE"
+done

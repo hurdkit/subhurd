@@ -1,0 +1,125 @@
+#!/bin/bash
+# subhurd-diff NAME [DIR]: derive the modified-files tree of a subhurd's
+# delta (05-scripts.md).  Pure shell over existing tools; a snapshot, not
+# a live view: run it when you look.  Deletions (files the subhurd
+# removed) are listed in $DIR/.deleted, since they cannot be extracted.
+set -e
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+NAME=$1
+OUT=${2:-$BASE/$NAME/modified}
+DELTA=$BASE/$NAME/root.delta
+# The base is the same partition the top level booted from; derive it
+# from the kernel command line like subhurd-boot does (root=part:N:device:
+# DISK -> /dev/DISKsN).  SUBHURD_BASEDEV overrides.
+derive_basedev () {
+    [ -r /proc/cmdline ] || return 1
+    for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	    root=part:*:device:*)
+		spec=${arg#root=}
+		part=${spec#part:}; part=${part%%:*}
+		disk=${spec##*:}
+		[ -e "/dev/${disk}s$part" ] || return 1
+		printf '/dev/%ss%s\n' "$disk" "$part"
+		return 0
+		;;
+	esac
+    done
+    return 1
+}
+BASEDEV=${SUBHURD_BASEDEV:-}
+if [ -z "$BASEDEV" ]; then
+    BASEDEV=$(derive_basedev) || {
+	echo "subhurd-diff: cannot derive the base device from /proc/cmdline; set SUBHURD_BASEDEV (e.g. /dev/wd0s2)" >&2
+	exit 1
+    }
+fi
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+command -v debugfs >/dev/null 2>&1 || {
+    echo "subhurd-diff: debugfs is required but not found in PATH" >&2
+    exit 1
+}
+[ -r "$BASEDEV" ] || {
+    echo "subhurd-diff: base device not readable: $BASEDEV" >&2
+    exit 1
+}
+[ -r "$DELTA" ] || {
+    echo "subhurd-diff: delta not readable: $DELTA" >&2
+    exit 1
+}
+
+# Header: magic[4] version u32 block_size u32 base_blocks u64 reserved u32.
+BS=$(od -An -tu4 -j8 -N4 "$DELTA" | tr -d ' ')
+BLOCKS=$(od -An -tu8 -j12 -N8 "$DELTA" | tr -d ' ')
+[ "$BS" -gt 0 ] 2>/dev/null || { echo "subhurd-diff: invalid delta block size: $BS" >&2; exit 1; }
+[ "$BLOCKS" -gt 0 ] 2>/dev/null || { echo "subhurd-diff: invalid delta block count: $BLOCKS" >&2; exit 1; }
+BMAP=$(( (BLOCKS + 7) / 8 ))
+BOFF=$(( 24 + BMAP ))		# first byte of the block area
+
+# Materialize the merged image: a copy of the base with the delta's
+# dirty blocks overlaid (one pass over the bitmap).  A sparse truncate
+# would not do: clean blocks must carry the base's real contents for
+# debugfs to walk the tree.
+dd if="$BASEDEV" of="$TMP/merged.img" bs=1M conv=sparse status=none
+od -An -v -tu1 -j24 -N"$BMAP" "$DELTA" | tr ' ' '\n' | grep -v '^$' | {
+  byte=0
+  while read -r v; do
+    if [ "$v" != 0 ]; then
+      for bit in 0 1 2 3 4 5 6 7; do
+        if [ $(( (v >> bit) & 1 )) = 1 ]; then
+          i=$((byte * 8 + bit))
+          dd if="$DELTA" of="$TMP/merged.img" bs="$BS" \
+            skip=$((BOFF + i * BS)) seek="$i" count=1 \
+            conv=notrunc iflag=skip_bytes status=none
+        fi
+      done
+    fi
+    byte=$((byte + 1))
+  done
+}
+
+# Walk both trees with debugfs and extract what differs.  rdump takes
+# the fs path first, the HOST directory second, and wants the host
+# directory to exist.  The chown complaints it prints as non-root are
+# noise; the files still land.
+mkdir -p "$TMP/base" "$TMP/merged"
+debugfs -R "rdump / $TMP/base" "$BASEDEV" >/dev/null 2>&1
+if ! find "$TMP/base" -mindepth 1 -print -quit | grep -q .; then
+  echo "subhurd-diff: debugfs cannot walk $BASEDEV (journaled or unsupported base filesystem)" >&2
+  exit 1
+fi
+debugfs -R "rdump / $TMP/merged" "$TMP/merged.img" >/dev/null 2>&1
+if ! find "$TMP/merged" -mindepth 1 -print -quit | grep -q .; then
+  echo "subhurd-diff: debugfs cannot walk merged image (delta/base mismatch?)" >&2
+  exit 1
+fi
+mkdir -p "$OUT"
+: > "$OUT/.deleted"
+cd "$TMP"
+diff -rq base merged | while IFS= read -r line; do
+  case "$line" in
+    "Files base/"*" and merged/"*" differ")
+      a=${line#Files base/}; a=${a%% and merged/*}
+      mkdir -p "$OUT/$(dirname "$a")"
+      cp "merged/$a" "$OUT/$a"
+      ;;
+    "Only in base"*": "*)
+      rest=${line#Only in }; rest=${rest%: *}
+      name=${line##*: }
+      rel=${rest#*/}
+      [ "$rel" = "$rest" ] && rel=
+      echo "${rel:+$rel/}$name" >> "$OUT/.deleted"
+      ;;
+    "Only in merged"*": "*)
+      rest=${line#Only in }; rest=${rest%: *}
+      name=${line##*: }
+      rel=${rest#*/}
+      [ "$rel" = "$rest" ] && rel=
+      mkdir -p "$OUT/$rel"
+      cp -r "merged/$rel/$name" "$OUT/$rel/"
+      ;;
+  esac
+done
+echo "modified tree in $OUT (deletions in $OUT/.deleted)"

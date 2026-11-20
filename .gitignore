@@ -1,0 +1,5 @@
+build/
+subhurd-gate
+tcpsplice
+subhurd-init
+tests/test-init

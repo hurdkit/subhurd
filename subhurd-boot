@@ -1,0 +1,76 @@
+#!/bin/sh
+# subhurd-boot NAME SLOT IP: run `boot` for one subhurd (05-scripts.md).
+#
+# The root store is the delta class over the live top-level root device;
+# the delta store opens the base read-only itself, so --readonly is gone
+# from the ext2fs line (subhurd.boot) and writes flow into the delta.
+# `boot` runs as root (it opens the base device); without --privileged
+# the subhurd itself gets pseudo ports only.
+#
+# The root-store spelling is fixed here (06 A1): boot's store argp takes
+# the class via -T and the rest as one positional name, and delta's name
+# is base=<store-spec>:file=<path>[:ro].
+set -e
+
+NAME=$1
+SLOT=$2
+IP=$3
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+# The delta base must be the same filesystem the top level booted from
+# (the whole disk is not it: the subhurd's ext2fs.static would find
+# bootloader bytes instead of an ext2 superblock and panic).  Derive the
+# partition from the kernel command line, which names the root store
+# (e.g. root=part:2:device:wd0); Hurd partition devnodes are named
+# /dev/DISKsPART and open through the file class without needing parted.
+derive_basedev () {
+    [ -r /proc/cmdline ] || return 1
+    for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	    root=part:*:device:*)
+		spec=${arg#root=}
+		part=${spec#part:}; part=${part%%:*}
+		disk=${spec##*:}
+		[ -e "/dev/${disk}s$part" ] || return 1
+		printf 'file:/dev/%ss%s\n' "$disk" "$part"
+		return 0
+		;;
+	esac
+    done
+    return 1
+}
+
+BASEDEV=${SUBHURD_BASEDEV:-}
+if [ -z "$BASEDEV" ]; then
+    BASEDEV=$(derive_basedev) || {
+	echo "subhurd-boot: cannot derive the base device from /proc/cmdline; set SUBHURD_BASEDEV (e.g. file:/dev/wd0s2)" >&2
+	exit 1
+    }
+fi
+
+# The delta store reads the base device raw, behind the top-level fs's
+# page cache: whatever the top level has not flushed yet is invisible to
+# the subhurd (a freshly re-installed /hurd/subhurd-init looks like an
+# inode of garbage mode and ext2fs.static asserts).  Flush before
+# seeding and booting.
+sync
+
+# Seed a clean ext2 superblock into the delta before boot opens it for
+# real (delta/delta-seed.c): the top-level root is live, so its
+# superblock is dirty and the subhurd's ext2fs.static would force
+# itself read-only no matter what --writable says.
+$BASE/bin/delta-seed "base=$BASEDEV:file=$BASE/$NAME/root.delta"
+
+# Use the delta-enabled boot staged under $BASE/bin (built with the delta
+# store class), not the system boot which rejects `delta` as a store type.
+# All three stdios go to /dev/console: boot calls tcgetattr(0), so stdin
+# must be a TTY (subhurd-add backgrounds this script); and the subhurd's
+# console output must not land on a file in the top-level root fs -- every
+# such write dirties base metadata the subhurd reads raw through the delta
+# store, which tears its view and crashes the first exec.  The console
+# output is visible on the VM's serial console (and its host-side log).
+exec $BASE/bin/boot --boot-script $BASE/subhurd.boot \
+     -f eth0=/dev/eth0m/$SLOT \
+     -c "root=pseudo-root subhurd.name=$NAME subhurd.ip=$IP" \
+     -T delta "base=$BASEDEV:file=$BASE/$NAME/root.delta" \
+     < /dev/console > /dev/console 2>&1

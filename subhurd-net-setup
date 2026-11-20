@@ -1,0 +1,91 @@
+#!/bin/sh
+# subhurd-net-setup: install the Ethernet multiplexer and print (never
+# execute) a candidate command for re-pointing the host's live pfinet
+# translator at the multiplexer.  The mux half is the documented subhurd
+# networking recipe and runs here.  The pfinet re-point touches the top
+# level's live configuration, needs a maintenance window, and its exact
+# flags must be preserved from the running translator.
+set -e
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+settrans -c /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0
+echo "eth-multiplexer installed at /dev/eth0m (bridged to /dev/eth0)."
+
+# Capture the live pfinet command line for the fallback script.
+PFINET_LINE=$(ps -A | grep '[p]finet' | head -n 1 || true)
+
+cat > "$BASE/net-fallback.sh" <<EOF
+#!/bin/sh
+# Restores the top-level NIC directly if the mux must be undone.
+# Original pfinet command line, captured by subhurd-net-setup:
+#   $PFINET_LINE
+# Re-point main pfinet back at /dev/eth0 with those same flags first.
+set -x
+settrans -ca /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0
+EOF
+chmod 0755 "$BASE/net-fallback.sh"
+
+# Discover the node(s) where pfinet is currently installed as a translator.
+# These are printed only; nothing here executes a translator change.
+# fsysopts(1) is present on every Hurd system and prints the live
+# translator command line; gettrans(1) is not shipped by all Debian
+# installs, so it is only a fallback.
+translator_cmd () {
+    if command -v fsysopts >/dev/null 2>&1; then
+        fsysopts "$1" 2>/dev/null
+    else
+        gettrans "$1" 2>/dev/null
+    fi
+}
+
+PFINET_NODES=""
+for node in /dev/eth0 /dev/net/eth0 /servers/socket/2; do
+    [ -e "$node" ] || continue
+    t=$(translator_cmd "$node") || true
+    case "$t" in
+        *pfinet*) PFINET_NODES="$PFINET_NODES $node" ;;
+    esac
+done
+if [ -d /dev/net ]; then
+    for node in /dev/net/*; do
+        [ -e "$node" ] || continue
+        t=$(translator_cmd "$node") || true
+        case "$t" in
+            *pfinet*)
+                case " $PFINET_NODES " in
+                    *" $node "*) ;;
+                    *) PFINET_NODES="$PFINET_NODES $node" ;;
+                esac
+                ;;
+        esac
+    done
+fi
+
+echo
+echo "pfinet re-point is NOT performed automatically."
+if [ -n "$PFINET_NODES" ]; then
+    for node in $PFINET_NODES; do
+        cmd=$(translator_cmd "$node") || true
+        # Build a candidate command that keeps every flag except the
+        # interface, which is moved onto the multiplexer's first port.
+        cand=$(printf '%s' "$cmd" | sed \
+            -e 's/--interface=[^ ]*/--interface=\/dev\/eth0m\/0/' \
+            -e 's/--interface [^ ]*/--interface \/dev\/eth0m\/0/')
+        echo "Discovered pfinet translator on: $node"
+        echo "  current:   $cmd"
+        echo "  candidate (PRINTED ONLY - review, then run manually):"
+        echo "    settrans -ca $node $cand"
+        echo
+    done
+else
+    echo "Could not auto-discover a pfinet translator node."
+    echo "Find it manually (usually under /dev/net/) and inspect with:"
+    echo "  gettrans NODE"
+    echo "  /hurd/pfinet --help"
+    echo
+fi
+echo "Re-pointing pfinet to /dev/eth0m/0 is a manual, one-time step that"
+echo "briefly drops the VM network; do it in a maintenance window, keeping"
+echo "all other pfinet flags identical.  Verify afterward that the top-level"
+echo "network still works."
+echo "Undo path: $BASE/net-fallback.sh"
