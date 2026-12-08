@@ -1,15 +1,47 @@
 #!/bin/sh
-# subhurd-net-setup: install the Ethernet multiplexer and print (never
-# execute) a candidate command for re-pointing the host's live pfinet
-# translator at the multiplexer.  The mux half is the documented subhurd
-# networking recipe and runs here.  The pfinet re-point touches the top
-# level's live configuration, needs a maintenance window, and its exact
-# flags must be preserved from the running translator.
+# subhurd-net-setup: install the Ethernet multiplexer and (by default)
+# only print a candidate command for re-pointing the host's live pfinet
+# translator at the multiplexer.  With --apply, execute the proven
+# re-point sequence instead (below); run it detached (nohup) because
+# it drops the live SSH session by design.  The mux half is the
+# documented subhurd networking recipe and always runs.  The pfinet
+# re-point touches the top level's live configuration, needs a
+# maintenance window, and its exact flags must be preserved from the
+# running translator.
+#
+# NOTE: /hurd/eth-multiplexer must be the hurdkit-4 switching build
+# (merged in the Hurd branch; the stock mux leaks locally-addressed
+# frames upstream to SLIRP, whose error replies poison TCP payload
+# between virtual interfaces).  ~/src/hurdkit-4 images ship it
+# in-image; older images need it deployed first.
 set -e
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 
-settrans -c /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0
-echo "eth-multiplexer installed at /dev/eth0m (bridged to /dev/eth0)."
+APPLY=
+if [ "${1:-}" = "--apply" ]; then
+    APPLY=1
+elif [ $# -gt 0 ]; then
+    echo "usage: subhurd-net-setup [--apply]" >&2
+    exit 2
+fi
+
+# virtio-net (not netdde): the mux opens /dev/vnet0 with the hardcoded
+# device_open name "eth", which virtio-net --serve accepts by default
+# (virtio-serve.c: no --name restriction).  No --device option needed;
+# that option only exists on the ethm-naming branch for netdde's "eth0".
+UPSTREAM=/dev/vnet0
+# Idempotent install: -c alone fails EBUSY when the mux is already
+# live (re-run --apply on a configured guest -- the smoke harness
+# does this).  Only install if no mux answers on /dev/eth0m;
+# otherwise reuse the running one (it already bridges $UPSTREAM
+# from its original install; re-pointing pfinet at a dead/second
+# mux port is what wedges the guest).
+if fsysopts /dev/eth0m 2>/dev/null | grep -q eth-multiplexer; then
+    echo "eth-multiplexer already live at /dev/eth0m (reusing)."
+else
+    settrans -c /dev/eth0m /hurd/eth-multiplexer --interface=$UPSTREAM
+    echo "eth-multiplexer installed at /dev/eth0m (bridged to $UPSTREAM)."
+fi
 
 # Capture the live pfinet command line for the fallback script.
 PFINET_LINE=$(ps -A | grep '[p]finet' | head -n 1 || true)
@@ -19,14 +51,163 @@ cat > "$BASE/net-fallback.sh" <<EOF
 # Restores the top-level NIC directly if the mux must be undone.
 # Original pfinet command line, captured by subhurd-net-setup:
 #   $PFINET_LINE
-# Re-point main pfinet back at /dev/eth0 with those same flags first.
+# Re-point main pfinet back at $UPSTREAM with those same flags first.
 set -x
-settrans -ca /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0
+settrans -ca /dev/eth0m /hurd/eth-multiplexer --interface=$UPSTREAM
 EOF
 chmod 0755 "$BASE/net-fallback.sh"
 
+# With --apply: run the proven pfinet re-point sequence.  Do not
+# reorder: (1) preserve live flags via fsysopts, swap only
+# --interface to the mux port 0 (a bare restart would drop the host
+# route/SSH); (2) `service ssh stop` FIRST, else live sockets make
+# the old pfinet refuse goaway (EBUSY) and settrans hangs; (3)
+# `settrans -cgf` (-g goaway old, -f force) on /servers/socket/2 (one
+# process serves IPv4 there and IPv6 via -6 /servers/socket/26;
+# pfinet must run as a translator, never bare); (4) verify gateway
+# ping, then `service ssh start`.  The new topology is verified
+# before returning; on failure the caller sees a nonzero exit and
+# should re-run or use the fallback script.
+if [ -n "$APPLY" ]; then
+    # Precondition: mux must already be live on /dev/eth0m (the
+    # install half above just installed it).  Without it the new
+    # pfinet has no backend and the re-point wedges the guest with
+    # no route back -- fail here, before touching pfinet.
+    if ! fsysopts /dev/eth0m 2>/dev/null | grep -q eth-multiplexer; then
+        echo "ERROR: /dev/eth0m mux not live; refusing to re-point pfinet" >&2
+        exit 1
+    fi
+    OLDCmd=$(fsysopts /servers/socket/2 2>/dev/null \
+        || fsysopts /servers/socket/26 2>/dev/null || true)
+    # fsysopts concatenates chief+active records and can yield
+    # DUPLICATED single-valued flags (two --interface=, two address
+    # sets) after a partial previous re-point.  Feeding that back
+    # starts a pfinet that dies on the second --interface.  Normalize
+    # by awk token filtering: keep the FIRST --interface/--address/
+    # --netmask/--gateway/--gateway6 (with its value), drop later
+    # duplicates, keep repeatable --address6 tokens, force the
+    # interface to the mux port 0.
+    NEWCAP=$(printf '%s' "$OLDCmd" | awk '
+      {
+        out = "";
+        seen = "";
+        for (i = 1; i <= NF; i++) {
+          t = $i;
+          # option name before =
+          eq = index(t, "=");
+          name = (eq ? substr(t, 1, eq - 1) : t);
+          if (name == "--interface" || name == "--address" || name == "--netmask" || name == "--gateway" || name == "--gateway6") {
+            if (index(seen, " " name " ")) { if (eq == 0 && i < NF) i++; continue }
+            seen = seen " " name " ";
+            if (name == "--interface") {
+              if (eq) { out = out " --interface=/dev/eth0m/0" }
+              else { out = out " --interface=/dev/eth0m/0"; i++ }
+              continue;
+            }
+          }
+          out = out " " t;
+        }
+        sub(/^ /, "", out);
+        # ensure interface present (older records used bare names)
+        if (index(out, "--interface=") == 0 && index(out, "--interface ") == 0)
+          out = out " --interface=/dev/eth0m/0";
+        print out;
+      }')
+    case "$NEWCAP" in
+        *"-6 /servers/socket/26"*|*"--ipv6=/servers/socket/26"*|*"--ipv6 /servers/socket/26"*) ;;
+        *) NEWCAP="$NEWCAP -6 /servers/socket/26" ;;
+    esac
+    echo "Preserved pfinet flags: $OLDCmd"
+    echo "Stopping sshd so the old pfinet can go away..."
+    service ssh stop 2>&1 || true
+    sleep 1
+    # Record length guard: the long fsysopts-derived argv can ERANGE
+    # ("Numerical result out of range") when written as the passive
+    # translator xattr -- observed live after a mux swap, with the
+    # old pfinet left running.  Fall back to the SHORT canonical
+    # record (Debian default shape; ifup sets addr/gw at runtime)
+    # whenever the preserved argv is long.  A short record always
+    # fits and is what subhurd-init installs in subhurds.
+    if [ ${#NEWCAP} -gt 200 ]; then
+        echo "Note: preserved pfinet argv is long (${#NEWCAP} chars); using short canonical record to avoid translator ERANGE"
+        NEWCAP="/hurd/pfinet -6 /servers/socket/26 --interface=/dev/eth0m/0 --address=10.0.2.15 --netmask=255.255.255.0 --gateway=10.0.2.2"
+    fi
+    echo "Re-pointing pfinet (orphan swap, no kill): $NEWCAP"
+    # Proven sequence on a fresh image (all steps observed live).
+    # Hazards avoided, each observed wedging/failing the guest:
+    #   - in-place passive replace ERANGEs through ext2fs xattr;
+    #   - `settrans -g`/`-gf` goaway: EBUSY from resident holders
+    #     (dhclient/syslog), and -gf hangs the guest outright;
+    #   - SIGTERM to the live pfinet: ignored while holders live,
+    #     and wedges the guest (fixed RIP) when our own launching
+    #     session is attached through it.
+    # The clean swap never kills or goaways the old pfinet:
+    #   (a) `settrans -kp` (no translator) drops the PASSIVE record
+    #       only (-k keep-active: live pfinet keeps serving);
+    #   (b) `settrans -ckp` installs the short record the same way
+    #       (-k essential: without it a passive set implies an
+    #       exclusive active-set and fails EBUSY);
+    #   (c) `settrans -aok` starts the new pfinet as the ACTIVE
+    #       translator, orphaning the old one (no goaway request,
+    #       no signal).  The new active must NOT pass `-6
+    #       /servers/socket/26` (the orphan still owns socket/26
+    #       and binds it -> EBUSY, translator dies); IPv6 for the
+    #       new pfinet comes from the passive record's -6 on the
+    #       next autostart.  Strip any -6 from the active argv.
+    # The orphan keeps the old address/config until it exits on
+    # its own; the new active owns /dev/eth0m/0.  Verify by live
+    # argv + gateway ping (fsysopts concatenates chief+active, so
+    # it cannot distinguish them).
+    timeout 30 settrans -kp /servers/socket/2 || {
+        echo "ERROR: settrans -kp (drop passive record) failed (rc=$?)" >&2
+        exit 1
+    }
+    timeout 30 settrans -ckp /servers/socket/2 $NEWCAP || {
+        echo "ERROR: settrans -ckp timed out/failed (rc=$?)" >&2
+        echo "Undo path: $BASE/net-fallback.sh" >&2
+        exit 1
+    }
+    ACTIVEARG=$(printf '%s' "$NEWCAP" | sed -e 's|-6 /servers/socket/26||g' -e 's|  *| |g')
+    timeout 30 settrans -aok /servers/socket/2 $ACTIVEARG || {
+        echo "ERROR: settrans -aok (orphan swap) timed out/failed (rc=$?)" >&2
+        echo "Undo path: $BASE/net-fallback.sh" >&2
+        exit 1
+    }
+    sleep 5
+    PFNEW=$(ps -e -o pid,args 2>/dev/null | grep '[p]finet' | awk '{print $1}')
+    if [ -z "$PFNEW" ]; then
+        echo "ERROR: pfinet failed to start!" >&2
+        echo "Undo path: $BASE/net-fallback.sh" >&2
+        exit 1
+    fi
+    echo "New pfinet running (PID $PFNEW)"
+    # fsysopts concatenates chief+active records (the orphan is
+    # still listed there), so verify on live process argv instead:
+    # at least one pfinet must name the mux port.
+    LIVEARGS=$(ps -e -o pid,args 2>/dev/null | grep '[/]hurd/pfinet')
+    case "$LIVEARGS" in
+        *"--interface=/dev/eth0m/0"*) ;;
+        *)
+            echo "ERROR: no pfinet on /dev/eth0m/0: $LIVEARGS" >&2
+            echo "Undo path: $BASE/net-fallback.sh" >&2
+            exit 1 ;;
+    esac
+    if ping -c2 -W3 10.0.2.2 >/dev/null 2>&1; then
+        echo "GATEWAY_OK"
+    else
+        echo "GATEWAY_FAIL" >&2
+        echo "Undo path: $BASE/net-fallback.sh" >&2
+        exit 1
+    fi
+    service ssh start 2>&1 || true
+    sleep 2
+    echo "pfinet re-point applied; top-level network on /dev/eth0m/0."
+    exit 0
+fi
+
 # Discover the node(s) where pfinet is currently installed as a translator.
-# These are printed only; nothing here executes a translator change.
+# Printed only in this default mode; nothing here executes a change.
+# (With --apply, execution already happened above and we exited.)
 # fsysopts(1) is present on every Hurd system and prints the live
 # translator command line; gettrans(1) is not shipped by all Debian
 # installs, so it is only a fallback.
@@ -39,7 +220,7 @@ translator_cmd () {
 }
 
 PFINET_NODES=""
-for node in /dev/eth0 /dev/net/eth0 /servers/socket/2; do
+for node in /dev/vnet0 /dev/eth0 /dev/net/eth0 /servers/socket/2 /servers/socket/26; do
     [ -e "$node" ] || continue
     t=$(translator_cmd "$node") || true
     case "$t" in
@@ -62,7 +243,8 @@ if [ -d /dev/net ]; then
 fi
 
 echo
-echo "pfinet re-point is NOT performed automatically."
+echo "pfinet re-point is NOT performed automatically (re-run with"
+echo "--apply inside a maintenance window to do it; it drops SSH)."
 if [ -n "$PFINET_NODES" ]; then
     for node in $PFINET_NODES; do
         cmd=$(translator_cmd "$node") || true
@@ -84,8 +266,7 @@ else
     echo "  /hurd/pfinet --help"
     echo
 fi
-echo "Re-pointing pfinet to /dev/eth0m/0 is a manual, one-time step that"
-echo "briefly drops the VM network; do it in a maintenance window, keeping"
-echo "all other pfinet flags identical.  Verify afterward that the top-level"
-echo "network still works."
+echo "To apply the re-point, re-run as: subhurd-net-setup --apply"
+echo "(detached under nohup; it briefly drops SSH, preserves all other"
+echo "pfinet flags, and verifies the gateway before returning)."
 echo "Undo path: $BASE/net-fallback.sh"

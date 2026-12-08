@@ -1,21 +1,45 @@
 #!/bin/bash
-# subhurd-add NAME [--ip IP] [--port PORT]: create and start a persistent
-# subhurd (05-scripts.md).  Idempotent: an existing running NAME reports
-# its port; an existing stopped NAME is started, not recreated.
+# subhurd-add NAME [--ip IP] [--port PORT] [--mask-file FILE]:
+# create and start a persistent subhurd (05-scripts.md).  Idempotent:
+# an existing running NAME reports its port; an existing stopped NAME
+# is started, not recreated.
+#
+# --mask-file FILE: extra first-boot masks for subhurd-init (one
+# absolute path per line, '#' comments allowed; each path is
+# truncated to empty in the subhurd's delta on first boot only).
+# The file is copied to $BASE/<name>/extra-mask because subhurd-init
+# reads it inside the subhurd, through the delta overlay -- a path
+# on the top level alone would not resolve there.  Ignored when
+# restarting an already-masked subhurd (first boot only).
 set -e
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 
 NAME=
 IP=
 PORT=
+MASK_FILE=
 while [ $# -gt 0 ]; do
   case "$1" in
     --ip) IP=$2; shift 2 ;;
     --port) PORT=$2; shift 2 ;;
-    -*) echo "usage: subhurd-add NAME [--ip IP] [--port PORT]" >&2; exit 2 ;;
+    --mask-file) MASK_FILE=$2; shift 2 ;;
+    --mask-file=*) MASK_FILE=${1#--mask-file=}; shift ;;
+    -*) echo "usage: subhurd-add NAME [--ip IP] [--port PORT] [--mask-file FILE]" >&2; exit 2 ;;
     *) NAME=$1; shift ;;
   esac
 done
+if [ -n "$MASK_FILE" ] && [ ! -r "$MASK_FILE" ]; then
+  echo "subhurd-add: --mask-file $MASK_FILE not readable" >&2; exit 2
+fi
+# Validate the staged path for boot-script substitution up front
+# (subhurd-boot re-validates): it becomes a --mask-file= argv token
+# on the generated boot line, so whitespace/sed metacharacters must
+# never reach it.
+case "$MASK_FILE" in
+  *' '*|*"$'\t'"*|*'|'*|*'&'*|*'$'*|*'\\'*|*"'"*|*'"'*)
+    echo "subhurd-add: --mask-file path contains unsafe characters: $MASK_FILE" >&2
+    exit 2 ;;
+esac
 case "$NAME" in
   ''|*[!a-z0-9-]*|-*|*-) echo "subhurd-add: bad NAME: $NAME" >&2; exit 2 ;;
 esac
@@ -31,6 +55,18 @@ if [ -d "$DIR" ]; then
   SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
   IP=$(awk '/^ip /{print $2}' "$DIR/config")
   PORT=$(awk '/^port /{print $2}' "$DIR/config")
+  # Slot hygiene: a guest reboot can leave .slots/<n> missing or
+  # stale.  Re-claim the recorded slot (mkdir is idempotent here:
+  # if another live subhurd owns it, fail loudly instead of
+  # double-booking the mux port/IP).
+  if [ -n "$SLOT" ] && [ ! -d "$BASE/.slots/$SLOT" ]; then
+    if mkdir "$BASE/.slots/$SLOT" 2>/dev/null; then
+      echo "subhurd-add: reclaimed slot $SLOT for $NAME"
+    else
+      echo "subhurd-add: slot $SLOT for $NAME is taken by another subhurd; run subhurd-del on it first" >&2
+      exit 1
+    fi
+  fi
 else
   # Claim the lowest free slot: mkdir is atomic, so two concurrent
   # managers cannot take the same slot.  Slots 1..MAXSLOTS map to mux
@@ -42,23 +78,66 @@ else
   [ "$MAXSLOTS" -ge 1 ] 2>/dev/null || { echo "subhurd-add: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2; }
   SLOT=
   for i in $(seq 1 "$MAXSLOTS"); do
+    # Slot 5 maps to 10.0.2.15 (top-level guest IP): unreachable.
+    if [ "$i" = 5 ]; then continue; fi
     if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; break; fi
+    # Slot taken: reclaim it if its owner is gone (config absent,
+    # or boot pid dead AND splice pid dead -- the subhurd-list
+    # "stale" definition).  A live owner is never stolen.
+    for d in "$BASE"/*/; do
+      [ -f "$d/config" ] || continue
+      oslot=$(awk '/^slot /{print $2}' "$d/config")
+      [ "$oslot" = "$i" ] || continue
+      alive=
+      for pf in boot splice; do
+        [ -f "$d/pids/$pf" ] && kill -0 "$(cat "$d/pids/$pf")" 2>/dev/null && alive=1
+      done
+      if [ -z "$alive" ]; then
+        echo "subhurd-add: reclaiming stale slot $i from ${d%/} (owner dead)"
+        rmdir "$BASE/.slots/$i" 2>/dev/null || true
+        if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; fi
+      fi
+      break
+    done
+    [ -n "$SLOT" ] && break
   done
-  [ "$SLOT" ] || { echo "subhurd-add: no free slots (1..$MAXSLOTS exhausted); remove unused subhurds or stale slot dirs under $BASE/.slots" >&2; exit 1; }
+  [ "$SLOT" ] || { echo "subhurd-add: no free slots (1..$MAXSLOTS exhausted); remove unused subhurds with subhurd-del or stale slot dirs under $BASE/.slots" >&2; exit 1; }
   IP=${IP:-10.0.2.$((SLOT + 10))}
   PORT=${PORT:-$((2200 + SLOT))}
   mkdir -p "$DIR/pids"
   printf 'name %s\nslot %s\nip %s\nmux eth0m/%s\nport %s\nmode persistent\ncreated %s\n' \
     "$NAME" "$SLOT" "$IP" "$SLOT" "$PORT" "$(date +%s)" > "$DIR/config"
 fi
+# Stage (or re-stage) the extra-mask list where subhurd-init can read
+# it inside the subhurd (through the overlay).  First boot only
+# consumes it; the copy stays as the record of what was applied.
+# On a restart of an already-masked subhurd the new list is staged
+# for the next *fresh* delta life (subhurd-del + add); the running
+# delta ignores it via the marker -- say so instead of silently
+# dropping the operator's intent.
+if [ -n "$MASK_FILE" ]; then
+  cp "$MASK_FILE" "$DIR/extra-mask"
+  if [ -f "$DIR/root.delta" ]; then
+    echo "subhurd-add: note: $NAME already has a delta; new mask list staged at $DIR/extra-mask but applies only on a fresh delta (subhurd-del $NAME first)" >&2
+  fi
+fi
 
 # The splice row connects per client connection, so subhurd reboots are
-# tolerated; 127.0.0.1:PORT -> IP:22.
-$BASE/bin/tcpsplice -l 127.0.0.1:$PORT $IP:22 &
+# tolerated; 0.0.0.0:PORT -> IP:22.  Wildcard (not 127.0.0.1) so QEMU
+# slirp hostfwd, which delivers to the guest's 10.0.2.15 address, can
+# reach it too; loopback-only would refuse slirp connections while
+# in-guest 127.0.0.1 tests still pass.
+$BASE/bin/tcpsplice -l 0.0.0.0:$PORT $IP:22 &
 echo $! > "$DIR/pids/splice"
 
 # The delta store initializes root.delta itself on first open.
-$BASE/bin/subhurd-boot "$NAME" "$SLOT" "$IP" &
+# Pass the staged mask list when present (fresh delta: subhurd-init
+# applies it on first boot; on a re-boot it is ignored via the marker).
+if [ -f "$DIR/extra-mask" ]; then
+  $BASE/bin/subhurd-boot "$NAME" "$SLOT" "$IP" --mask-file="$DIR/extra-mask" &
+else
+  $BASE/bin/subhurd-boot "$NAME" "$SLOT" "$IP" &
+fi
 echo $! > "$DIR/pids/boot"
 
 SSH_TIMEOUT=${SUBHURD_SSH_TIMEOUT:-120}

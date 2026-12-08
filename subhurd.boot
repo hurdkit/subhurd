@@ -15,6 +15,14 @@
 # parser and pass no arguments, so they stay last.  The variables come
 # from subhurd-boot's -c line; the fs execs the wrapper, which applies
 # the mask list and execs /hurd/init.
+#
+# IMPORTANT: with --boot-command set, libdiskfs builds the init argv
+# ONLY from this script line (boot-start.c: argz_create of
+# _diskfs_boot_command); the --multiboot-command-line (${kernel-command-line}
+# above, i.e. subhurd-boot's -c line) is ignored for argv purposes.
+# Extra subhurd-init arguments (currently --mask-file=) must therefore
+# be substituted into this line itself -- see ${subhurd.mask}, which
+# subhurd-boot replaces with "--mask-file=PATH" or "" before exec.
 
-/hurd/ext2fs.static --writable --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --kernel-task=${kernel-task} --exec-server-task=${exec-task} -T device ${root-device} --boot-command /hurd/subhurd-init ${subhurd.name} ${subhurd.ip} $(task-create) $(task-resume)
+/hurd/ext2fs.static --writable --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --kernel-task=${kernel-task} --exec-server-task=${exec-task} -T device ${root-device} --boot-command /hurd/subhurd-init ${subhurd.name} ${subhurd.ip} ${subhurd.mask} $(task-create) $(task-resume)
 /hurd/exec.static $(exec-task=task-create)

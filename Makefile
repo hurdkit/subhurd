@@ -3,16 +3,19 @@
 #
 # Built with the x86_64-gnu cross prefix that hurdkit's toolchain stage
 # leaves in ~/opt/x86_64-gnu; the binaries run on the top-level Hurd
-# inside the VM.  HURD points at the local 3p/hurd checkout, which is
-# only ever read: the delta store builds out of tree until the subtree
-# merge (patches/0001 records the in-tree registration for later).
+# inside the VM.  HURDKIT_DIR points at the local hurdkit checkout
+# (override with HURDKIT_DIR=/path); HURD derives from it and points
+# at its 3p/hurd tree, which is only ever read: the delta store
+# builds out of tree until the subtree merge (patches/0001 records
+# the in-tree registration for later).
 #
 # `make` builds and checks.  Nothing here runs on this host: running the
 # delta unit test or a subhurd needs the VM, which is the Phase 1/2 gate
 # in 06-verification.md, and the stop point of this session.
 
 PREFIX ?= $(HOME)/opt/x86_64-gnu
-HURD ?= $(HOME)/src/hurdkit/3p/hurd
+HURDKIT_DIR ?= $(HOME)/src/hurdkit-4
+HURD ?= $(HURDKIT_DIR)/3p/hurd
 HOSTCC ?= cc
 
 # Specialized Hurd boot binary with delta store support.  Built out of tree
@@ -109,6 +112,14 @@ check: all tests/test-init
 	@file $(TOOLS) build/tests/test-delta $(BOOT) | sed 's/, BuildID.*//'
 	@echo "Hurd ELF only; the run gates (tests, boot, ssh) need the VM"
 
+# Full-stack smoke test on a throwaway hurdkit-4 VM overlay: deploy,
+# net-setup --apply, two persistent subhurds, gate cold-boot login,
+# hostfwd login, teardown.  Env: SMOKE_SSH_PORT (default 5657),
+# SMOKE_NAME (default subhurdsmoke); flags via SMOKE_OPTS (e.g.
+# --reuse --keep-vm).  Never uses port 3333.
+smoke: all
+	HURDKIT_DIR="$(HURDKIT_DIR)" python3 tests/smoke.py $(SMOKE_OPTS)
+
 install: all
 ifndef DESTDIR
 	$(error DESTDIR= required: / inside the VM, or a staging dir on the host)
@@ -122,11 +133,11 @@ endif
 	install -m 0755 subhurd-init $(DESTDIR)/hurd/subhurd-init
 
 # Debian package of the same tree, for the harness to install into the
-# VM.  Build it ON the VM, where `dpkg --print-architecture` names the
-# Hurd arch correctly; when cross-packaging from the host, set
-# DEB_ARCH= to whatever the VM's dpkg reports.
+# VM.  The payload is Hurd ELF regardless of build host, so the arch
+# defaults to hurd-amd64; override with DEB_ARCH= if the target's
+# dpkg reports a different name (e.g. when building on the VM).
 DEB_VERSION ?= 0.1
-DEB_ARCH ?= $(shell dpkg --print-architecture 2>/dev/null || echo unknown)
+DEB_ARCH ?= hurd-amd64
 DEB = build/subhurd-tools_$(DEB_VERSION)_$(DEB_ARCH).deb
 
 deb: all
@@ -148,4 +159,4 @@ tests/test-init: subhurd-init.c tests/test-init.c
 clean:
 	rm -rf build $(TOOLS) tests/test-init
 
-.PHONY: all check install clean
+.PHONY: all check smoke install deb clean

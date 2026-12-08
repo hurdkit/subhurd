@@ -22,6 +22,26 @@ stop_pid () { # file: SIGTERM, then SIGKILL after grace
 }
 
 stop_pid "$DIR/pids/splice"
+# Belt for a stale splice pidfile (e.g. an earlier add whose splice
+# died and was restarted by hand): reap any live splice still
+# listening on this subhurd's port, matched by its exact argv, so
+# the port is truly free for the next add.  The pidfile path above
+# is the normal case; this only fires when the recorded pid is gone.
+PORT=$(awk '/^port /{print $2}' "$DIR/config")
+IP=$(awk '/^ip /{print $2}' "$DIR/config")
+if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
+  for p in /proc/[0-9]*; do
+    # Hurd procfs: a namespace task can vanish between glob and read;
+    # the input redirect fails before tr runs, so guard with test -r
+    # on a subshell-opened fd via cat in a group (errors suppressed).
+    cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
+    [ -n "$cmd" ] || continue
+    case "$cmd" in
+      *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
+        kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
+    esac
+  done
+fi
 stop_pid "$DIR/pids/boot"
 
 # Let the proc server reap the subhurd tasks.

@@ -1,7 +1,10 @@
 /* subhurd-gate: ephemeral subhurd ssh gatekeeper (stuff/design/04).
 
    Listens on 127.0.0.1:3333 by default; each connection gets a fresh,
-   masked subhurd over tcp splice, destroyed on disconnect.  Keeps K
+   masked subhurd over tcp splice, destroyed on disconnect.  An
+   optional -m/SUBHURD_MASK_FILE list adds operator-chosen paths to
+   truncate in every ephemeral subhurd on first boot (see
+   subhurd-init.c's apply_extra_masks).  Keeps K
    subhurds parked (booted, sshd up, no client) to hide boot latency;
    a parked subhurd is claimed by the atomic rename pids/parked ->
    pids/busy, so two connections can never get the same one.  State is
@@ -35,10 +38,16 @@
 #define DEF_IDLE	(2 * 3600)
 #define MAX_SLOTS	255	/* compile-time ceiling; runtime limit via SUBHURD_MAXSLOTS */
 #define FIRST_SLOT	1
+/* Slot 5 maps to 10.0.2.15 (slot+10): the top-level guest's own
+   address on eth0m/0 (QEMU slirp guest IP).  A subhurd allocated
+   there is unreachable -- connections to 10.0.2.15 always land on
+   the top level.  Never allocate slot 5. */
+#define RESERVED_SLOT	5
 #define DEF_MAXSLOTS	63
 
 static char *base_dir;
 static char *boot_wrapper;
+static char *mask_file;		/* extra first-boot masks, or NULL */
 static char *tcpsplice;
 static int max_slots = DEF_MAXSLOTS;
 static int boot_timeout = 60;
@@ -153,6 +162,32 @@ tcp_probe (const char *ip, int port, int timeout_ms)
   return 0;
 }
 
+/* Ephemeral subhurd naming and addressing, shared by the parked-pool
+   refill loop and the on-demand cold-boot path.  The name must be
+   unique per boot: two concurrent cold boots from one gate process
+   previously both used "eph-<pid>", so the second mkdir_p'd over the
+   first's live directory and stomped its config/pids.  The counter
+   makes the name unique within the process; the timestamp separates
+   gate restarts.  Addressing matches subhurd-add (10.0.2.(slot+10)):
+   subhurd-init hardcodes gateway 10.0.2.2 and the mux fabric routes
+   only 10.0.2.0/24, so a separate episodic network can never answer
+   (NIC up, sshd up, no route back).  Slot is unique at any time, so
+   reuse after teardown is safe.  */
+static int eph_counter;
+
+static void
+eph_name (char *buf, size_t len)
+{
+  snprintf (buf, len, "eph-%d-%ld-%d", (int) getpid (),
+	    (long) time (0), eph_counter++);
+}
+
+static void
+slot_ip (int slot, char *buf, size_t len)
+{
+  snprintf (buf, len, "10.0.2.%d", slot + 10);
+}
+
 static int
 claim_slot (void)
 {
@@ -160,6 +195,8 @@ claim_slot (void)
   int i;
   for (i = FIRST_SLOT; i <= max_slots; i++)
     {
+      if (i == RESERVED_SLOT)
+	continue;
       snprintf (path, sizeof path, "%s/.slots/%d", base_dir, i);
       if (mkdir (path, 0755) == 0)
 	return i;
@@ -188,13 +225,49 @@ boot_eph (const char *name, int slot, const char *ip, int parked,
 	      "mode ephemeral\ncreated %ld\n",
 	      name, slot, ip, slot, 2200 + slot, (long) time (0));
 
+  /* Stage the operator's mask list into this subhurd's directory
+     (like subhurd-add): subhurd-init reads it inside the subhurd,
+     through the overlay, so the gate's -m path (a top-level path)
+     must be copied there first.  The staged copy is what
+     --mask-file points at; a copy failure aborts this boot (caller
+     tears down) rather than booting unmasked silently.  */
+  char staged_mask[600] = "";
+  if (mask_file)
+    {
+      char cmd[1200];
+      snprintf (staged_mask, sizeof staged_mask, "%s/extra-mask", dir);
+      if (strlen (staged_mask) + 32 >= sizeof staged_mask)
+	return -1;
+      snprintf (cmd, sizeof cmd, "/bin/cp -- %s %s", mask_file, staged_mask);
+      if (system (cmd) != 0)
+	{
+	  syslog (LOG_WARNING, "subhurd-gate: cannot stage mask file %s", mask_file);
+	  return -1;
+	}
+    }
+
   snprintf (slotstr, sizeof slotstr, "%d", slot);
   pid = fork ();
   if (pid < 0)
     return -1;
   if (pid == 0)
     {
-      execl (boot_wrapper, "subhurd-boot", name, slotstr, ip, (char *) 0);
+      /* Extra masks ride along as subhurd-boot's --mask-file arg
+	 pointing at the staged per-subhurd copy (above).  The buffer
+	 is sized for the longest staged path; refuse rather than
+	 silently truncate (a truncated path would mask the wrong
+	 file or none at all).  */
+      if (mask_file)
+	{
+	  char mfarg[640];
+	  int n = snprintf (mfarg, sizeof mfarg, "--mask-file=%s", staged_mask);
+	  if (n < 0 || (size_t) n >= sizeof mfarg)
+	    _exit (126);
+	  execl (boot_wrapper, "subhurd-boot", name, slotstr, ip, mfarg,
+		 (char *) 0);
+	}
+      else
+	execl (boot_wrapper, "subhurd-boot", name, slotstr, ip, (char *) 0);
       _exit (127);
     }
   snprintf (path, sizeof path, "%s/pids/boot", dir);
@@ -385,18 +458,17 @@ refill (int k, int cap)
 {
   char name[64], ip[64], dir[600];
   pid_t pid;
-  int slot, n = 0;
+  int slot;
 
   for (;;)
     {
       while (count_parked () < k && count_running () < cap)
 	{
-	  snprintf (name, sizeof name, "eph-%d-%ld-%d", (int) getpid (),
-		    (long) time (0), n++);
+	  eph_name (name, sizeof name);
 	  slot = claim_slot ();
 	  if (slot < 0)
 	    break;
-	  snprintf (ip, sizeof ip, "10.10.10.%d", slot + 1);
+	  slot_ip (slot, ip, sizeof ip);
 	  if (boot_eph (name, slot, ip, 1, -1, &pid) != 0)
 	    {
 	      char slotpath[64];
@@ -428,10 +500,19 @@ sweep (void)
   memset (slots, 0, sizeof slots);
   while ((e = readdir (d)) != 0)
     {
+      /* Persistent subhurds keep their slot allocation across a gate
+	 restart: record every config's slot before sweeping ephemerals,
+	 so the release pass below never frees a live persistent slot
+	 (which would let a later boot reuse its IP/mux port while the
+	 original still runs).  */
+      if (config_get (e->d_name, "slot", val) == 0)
+	{
+	  int sl = atoi (val);
+	  if (sl >= FIRST_SLOT && sl <= MAX_SLOTS)
+	    slots[sl] = 1;
+	}
       if (strncmp (e->d_name, "eph-", 4) != 0)
 	continue;
-      if (config_get (e->d_name, "slot", val) == 0)
-	slots[atoi (val)] = 1;
       snprintf (path, sizeof path, "%s/%s/pids/boot", base_dir, e->d_name);
       if (read_line (path, val, sizeof val) == 0)
 	{
@@ -472,8 +553,8 @@ handle_client (int clientfd, int idle_timeout, int cap)
 	    }
 	  return;
 	}
-      snprintf (name, sizeof name, "eph-%d", (int) getpid ());
-      snprintf (ip, sizeof ip, "10.10.10.%d", slot + 1);
+      eph_name (name, sizeof name);
+      slot_ip (slot, ip, sizeof ip);
       if (boot_eph (name, slot, ip, 0, clientfd, &boot_pid) != 0)
 	{
 	  teardown (name, slot, boot_pid, 0);
@@ -552,7 +633,7 @@ main (int argc, char **argv)
   struct sockaddr_in peer;
   socklen_t plen = sizeof peer;
 
-  while ((c = getopt (argc, argv, "p:a:c:k:t:d:b:S:")) != -1)
+  while ((c = getopt (argc, argv, "p:a:c:k:t:d:b:S:m:")) != -1)
     switch (c)
       {
       case 'p':
@@ -579,10 +660,13 @@ main (int argc, char **argv)
       case 'S':
 	tcpsplice = optarg;
 	break;
+      case 'm':
+	mask_file = optarg;
+	break;
       default:
 	fprintf (stderr,
 		 "usage: subhurd-gate [-p PORT] [-a ADDR] [-c CAP] [-k POOL]"
-		 " [-t IDLE] [-d BASEDIR] [-b BOOT] [-S TCPSPLICE]\n");
+		 " [-t IDLE] [-d BASEDIR] [-b BOOT] [-S TCPSPLICE] [-m MASKS]\n");
 	return 2;
       }
 
@@ -611,6 +695,8 @@ main (int argc, char **argv)
     boot_wrapper = getenv ("SUBHURD_BOOT") ?: "/var/lib/subhurds/bin/subhurd-boot";
   if (! tcpsplice)
     tcpsplice = getenv ("SUBHURD_TCPSPLICE") ?: "/var/lib/subhurds/bin/tcpsplice";
+  if (! mask_file)
+    mask_file = getenv ("SUBHURD_MASK_FILE");
   {
     const char *ms = getenv ("SUBHURD_MAXSLOTS");
     if (ms && *ms)
@@ -651,6 +737,14 @@ main (int argc, char **argv)
 	refill (pool, cap);
     }
 
+  /* Per-client handlers are forked children of the accept loop;
+     without reaping they accumulate as zombies for the gate's whole
+     lifetime.  SIG_IGN auto-reaps on POSIX/Hurd.  Set it only here,
+     in the parent: the refill child (above) never waitpids, but
+     handle_client() does waitpid its own splice/boot children, so
+     each handler child restores SIG_DFL before calling it.  */
+  signal (SIGCHLD, SIG_IGN);
+
   lfd = listen_on (addr, port);
   if (lfd < 0)
     {
@@ -673,6 +767,9 @@ main (int argc, char **argv)
       if (fork () == 0)
 	{
 	  close (lfd);
+	  /* Undo the parent's auto-reap: handle_client waitpids its
+	     own children, which SIG_IGN would turn into ECHILD.  */
+	  signal (SIGCHLD, SIG_DFL);
 	  handle_client (clientfd, idle, cap);
 	  close (clientfd);
 	  _exit (0);

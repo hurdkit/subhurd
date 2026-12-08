@@ -1,11 +1,21 @@
 #!/bin/sh
-# subhurd-boot NAME SLOT IP: run `boot` for one subhurd (05-scripts.md).
+# subhurd-boot NAME SLOT IP [--mask-file=PATH]: run `boot` for one
+# subhurd (05-scripts.md).
 #
 # The root store is the delta class over the live top-level root device;
 # the delta store opens the base read-only itself, so --readonly is gone
 # from the ext2fs line (subhurd.boot) and writes flow into the delta.
 # `boot` runs as root (it opens the base device); without --privileged
 # the subhurd itself gets pseudo ports only.
+#
+# --mask-file=PATH (or $SUBHURD_MASK_FILE): extra per-first-boot masks
+# for subhurd-init, one absolute path per line.  The path must be
+# readable *inside* the subhurd (through the delta overlay);
+# subhurd-add copies the file to $BASE/<name>/extra-mask for this
+# reason.  It reaches subhurd-init as a --mask-file= argv token
+# substituted into the boot script line (${subhurd.mask} in
+# subhurd.boot): with --boot-command, libdiskfs argv comes only from
+# the script line, NOT from the -c multiboot command line below.
 #
 # The root-store spelling is fixed here (06 A1): boot's store argp takes
 # the class via -T and the rest as one positional name, and delta's name
@@ -15,6 +25,12 @@ set -e
 NAME=$1
 SLOT=$2
 IP=$3
+MASK_FILE=${SUBHURD_MASK_FILE:-}
+case "${4:-}" in
+    --mask-file=*) MASK_FILE=${4#--mask-file=} ;;
+    '') ;;
+    *) echo "usage: subhurd-boot NAME SLOT IP [--mask-file=PATH]" >&2; exit 2 ;;
+esac
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 
 # The delta base must be the same filesystem the top level booted from
@@ -61,15 +77,43 @@ sync
 # itself read-only no matter what --writable says.
 $BASE/bin/delta-seed "base=$BASEDEV:file=$BASE/$NAME/root.delta"
 
-# Use the delta-enabled boot staged under $BASE/bin (built with the delta
-# store class), not the system boot which rejects `delta` as a store type.
-# All three stdios go to /dev/console: boot calls tcgetattr(0), so stdin
-# must be a TTY (subhurd-add backgrounds this script); and the subhurd's
-# console output must not land on a file in the top-level root fs -- every
-# such write dirties base metadata the subhurd reads raw through the delta
-# store, which tears its view and crashes the first exec.  The console
-# output is visible on the VM's serial console (and its host-side log).
-exec $BASE/bin/boot --boot-script $BASE/subhurd.boot \
+# Generate a custom boot script with NAME and IP hardcoded.  The
+# $(task-create)/$(task-resume) tokens stay: boot's script parser
+# consumes them, and a script line without $(task-create) has no task,
+# so boot_script_exec skips the command entirely and boot parks with
+# the fs never mounted.  The tokens never reach the module argv; what
+# does reach the booted init as argv[1] is libdiskfs's own
+# --kernel-task=N insertion (boot-start.c argz_insert), which
+# subhurd-init skips.
+BOOTSCRIPT=$(mktemp /tmp/subhurd-boot.XXXXXX) || exit 1
+MASKARG=
+if [ -n "$MASK_FILE" ]; then
+    # The path is substituted into the boot-script line (one argv
+    # token): reject anything that would split the token or corrupt
+    # the sed program (whitespace, quotes, | & $ backslash).
+    case "$MASK_FILE" in
+        *' '*|*'|'*|*'&'*|*'$'*|*'\\'*|*"'"*|*'"'*)
+            echo "subhurd-boot: unsafe --mask-file path: $MASK_FILE" >&2
+            rm -f "$BOOTSCRIPT"; exit 2 ;;
+    esac
+    MASKARG="--mask-file=$MASK_FILE"
+fi
+sed -e 's|\${subhurd\.name}|'"$NAME"'|g' \
+    -e 's|\${subhurd\.ip}|'"$IP"'|g' \
+    -e 's|\${subhurd\.mask}|'"$MASKARG"'|g' \
+    $BASE/subhurd.boot > "$BOOTSCRIPT" || {
+    rm -f "$BOOTSCRIPT"; exit 1
+}
+grep -q '${subhurd.' "$BOOTSCRIPT" && {
+    echo "subhurd-boot: template variables not substituted in $BOOTSCRIPT" >&2
+    rm -f "$BOOTSCRIPT"; exit 1
+}
+
+# Use the delta-enabled boot staged under $BASE/bin.
+# NOTE: the -c command line only feeds ${kernel-command-line} (for
+# /hurd/startup's own parsing); subhurd-init's argv comes from the
+# boot script line above -- see subhurd.boot.
+exec $BASE/bin/boot --boot-script "$BOOTSCRIPT" \
      -f eth0=/dev/eth0m/$SLOT \
      -c "root=pseudo-root subhurd.name=$NAME subhurd.ip=$IP" \
      -T delta "base=$BASEDEV:file=$BASE/$NAME/root.delta" \

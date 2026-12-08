@@ -47,7 +47,7 @@ make install DESTDIR=/
   `SUBHURD_BASE`) to match your system. `subhurd-diff` defaults to
   `/dev/hd0s1` and can be overridden with `SUBHURD_BASEDEV`.
 - **Networking (required before first `subhurd-add`):** run `subhurd-net-setup`
-  as root. It installs `/dev/eth0m` bridged to `/dev/eth0` and writes a
+  as root. It installs `/dev/eth0m` bridged to `/dev/vnet0` and writes a
   fallback script. Without it, `subhurd-boot` fails with
   `/dev/eth0m/<slot>: No such file or directory`. It does **not** automatically
   re-point the main `pfinet` translator. Re-pointing `pfinet` is manual, can
@@ -103,6 +103,7 @@ when the session ends or times out. Omit `-a`/`-p` to use the default
 | `SUBHURD_PARKED_MEM_MB` | `256` | `subhurd-gate` (MiB budget per parked subhurd) |
 | `SUBHURD_BOOT` | `/var/lib/subhurds/bin/subhurd-boot` | `subhurd-gate -b` |
 | `SUBHURD_TCPSPLICE` | `/var/lib/subhurds/bin/tcpsplice` | `subhurd-gate -S` |
+| `SUBHURD_MASK_FILE` | unset | extra first-boot masks (`subhurd-boot`, `subhurd-gate -m`); see [Masking](#masking-identity-and-extra-files) |
 
 The gatekeeper also accepts CLI flags `-d BASEDIR`, `-b BOOT`, `-S TCPSPLICE`
 which override these variables for nonstandard installations.
@@ -233,11 +234,11 @@ flowchart TB
 
 - An `x86_64-gnu` cross toolchain (default: `$(HOME)/opt/x86_64-gnu`)
 - A local Hurd source tree for headers and libstore sources (default:
-  `$(HOME)/src/hurdkit/3p/hurd`, read-only)
+  `$HURDKIT_DIR/3p/hurd`, read-only)
 - Host tools: `make`, `cc`, `sh`, `file`; for packaging: `dpkg-deb` and
   `dpkg --print-architecture`
 
-Override defaults with `make PREFIX=/path HURD=/path`.
+Override defaults with `make PREFIX=/path HURDKIT_DIR=/path (or HURD=/path)`.
 
 ### Runtime (target Hurd system)
 
@@ -321,14 +322,17 @@ subhurd-net-setup
 ```
 
 Run it as root on the target Hurd system. It installs `/dev/eth0m` bridged to
-`/dev/eth0` and writes `$SUBHURD_BASE/net-fallback.sh`.
+`/dev/vnet0` and writes `$SUBHURD_BASE/net-fallback.sh`.
 
-It does **not** automatically re-point the main `pfinet` translator.
-Re-pointing `pfinet` to `/dev/eth0m/0` is a manual, connectivity-affecting
-step that should be done in a maintenance window using the system's current
-translator arguments (inspect with tools such as `gettrans` and
-`/hurd/pfinet --help`). `subhurd-net-setup` prints a candidate re-point
-command for each discovered `pfinet` node for review, but never executes it.
+By default it only **prints** a candidate re-point command for each
+discovered `pfinet` node, for review. Re-pointing the main `pfinet`
+translator to `/dev/eth0m/0` is a connectivity-affecting step: run
+`subhurd-net-setup --apply` inside a maintenance window (detached,
+e.g. under `nohup`, since it drops the live SSH session) to execute
+the proven sequence — preserve the live flags via `fsysopts`, stop
+sshd, `settrans -cgf`, verify gateway ping, restart sshd. Inspect
+the current translator with tools such as `fsysopts` and
+`/hurd/pfinet --help` if you prefer to re-point by hand.
 
 Persistent subhurds created by `subhurd-add` are reached through a host-local
 forwarded SSH port; subhurd networking still needs to be correctly configured
@@ -350,17 +354,43 @@ subhurd-del NAME
   `$SUBHURD_BASE/<name>/`, starts forwarding, boots the subhurd, and waits
   for its SSH service. By default the slot determines the subhurd's mux
   interface, IP address, and host-local SSH forward port; `--ip` and `--port`
-  override the IP address and forwarded port.
+  override the IP address and forwarded port. Slot `N` maps to mux
+  interface `eth0m/N`, IP `10.0.2.(N+10)`, and splice port `2200+N`
+  (slot 1 → `10.0.2.11`:2201, slot 2 → `10.0.2.12`:2202, …). Slot 5 is
+  **never allocated**: it would map to `10.0.2.15`, the top-level
+  guest's own address on `eth0m/0`, where a subhurd would be
+  unreachable (connections always land on the top level). Allocation
+  in both `subhurd-add` and `subhurd-gate` skips it.
 - **Idempotence:** if a subhurd is already running, `subhurd-add` reports its
   SSH port; if it exists but is stopped, it is started without being recreated.
 - **Connection:** on success, `subhurd-add` prints an SSH command such as
-  `ssh -p <port> localhost`. The forwarded port listens on `127.0.0.1` and
-  connects to the subhurd's SSH service.
+  `ssh -p <port> localhost`. The forwarded port listens on all guest
+  interfaces (`0.0.0.0`, so QEMU slirp hostfwd delivering to the guest's
+  `10.0.2.15` can reach it, not only in-guest loopback) and connects to
+  the subhurd's SSH service. That port is *inside* the VM
+  (guest `tcpsplice`); to reach it from the host, forward it through
+  QEMU at launch with hurdkit's `HOSTFWDS`, e.g. for slot 1 (port 2201):
+
+  ```sh
+  # host-side, before starting the VM (hurdkit-4, p384 guest keys):
+  HURDKIT_DIR=$HOME/src/hurdkit-4
+  NAME=subhurdtest SSH_PORT=5656 HOSTFWDS="2201:2201" DAEMONIZE=1 \
+    WAIT_SSH=90s bash $HURDKIT_DIR/scripts/hurd_vm.sh virtio
+  # then, from the host:
+  ssh -p 2201 -i $HURDKIT_DIR/img/keys/root_p384 root@127.0.0.1
+  ```
+
+  Without a matching `HOSTFWDS` entry the splice port is reachable
+  only from inside the guest.
 - **Startup timeout:** if the subhurd's SSH service does not answer within the
   startup timeout, `subhurd-add` exits with an error. Inspect recorded state and
   clean up with `subhurd-del NAME` if needed.
 - **`subhurd-list`:** reports entries from per-subhurd `config` files and shows
-  a PID-based state (`running` or `stale`), not a full health check.
+  a PID-based state (`running` or `stale`), not a full health check. A
+  `stale` entry’s slot (`.slots/<n>`) is reclaimed automatically by the
+  next `subhurd-add` that needs a free slot; restart a stale subhurd
+  with `subhurd-add NAME` (no recreation), or remove it with
+  `subhurd-del NAME`.
 - **`subhurd-del`:** stops subhurd-related processes, removes the subhurd's
   directory (including its delta and recorded state), and releases its slot.
   This discards the subhurd's changes.
@@ -394,14 +424,57 @@ Common options:
 - `-p PORT` - listen port (default `3333`)
 - `-c CAP` - maximum concurrent ephemeral subhurds
 - `-k POOL` - number of parked (pre-booted) subhurds to keep warm; if omitted,
-  a value is derived automatically
+  a value is derived automatically. With `POOL > 0` a refill loop boots
+  ephemerals ahead of demand and marks each `pids/parked`; an incoming
+  connection claims one by atomic rename (`pids/parked` → `pids/busy`),
+  probes its SSH service, and splices to it — a warm claim answers in
+  well under a second versus tens of seconds for a cold boot. A parked
+  subhurd whose SSH never answers is torn down and the next is tried;
+  if none is parked, the connection cold-boots on demand. Ephemeral
+  names are unique per boot (`eph-<pid>-<time>-<counter>`) so concurrent
+  cold boots and refills cannot collide.
 - `-t SECONDS` - idle timeout before an ephemeral subhurd is torn down
 - `-d BASEDIR`, `-b BOOT`, `-S TCPSPLICE` - override the base directory and
   helper paths for nonstandard installations (also `SUBHURD_BASE`,
   `SUBHURD_BOOT`, `SUBHURD_TCPSPLICE` env vars)
+- `-m MASKS` - extra first-boot mask list applied to every ephemeral
+  subhurd (also `SUBHURD_MASK_FILE`); see [Masking](#masking-identity-and-extra-files)
 
 The gateway defaults to localhost; expose it on another address/port only when
 you intend to accept connections there.
+
+### Masking identity and extra files
+
+On a fresh delta's first boot, `subhurd-init` replaces the top level's
+identity files in the subhurd's overlay (hostname, machine-id, network
+config, locked passwords, fresh SSH host keys). Later boots of the same
+delta skip this, so persistent subhurds keep their identity.
+
+You can additionally truncate operator-chosen files to empty in the
+subhurd (the base image keeps its copy) with a mask list — one absolute
+path per line, `#` comments and blank lines ignored:
+
+```sh
+# /path/to/masks.txt
+# hide a top-level secret from this subhurd
+/root/.top-level-secret
+/etc/some-top-level-config
+```
+
+```sh
+subhurd-add demo --mask-file /path/to/masks.txt
+# or, for every ephemeral subhurd:
+subhurd-gate -m /path/to/masks.txt
+# or via the environment for direct subhurd-boot runs:
+SUBHURD_MASK_FILE=/var/lib/subhurds/demo/extra-mask subhurd-boot demo 1 10.0.2.11
+```
+
+`subhurd-add` copies the list to `$SUBHURD_BASE/<name>/extra-mask`
+because `subhurd-init` reads it *inside* the subhurd, through the delta
+overlay. Masks apply on first boot only. Missing, non-absolute, or
+refused paths (boot-critical files such as `/etc/init.d/urandom`,
+`/etc/subhurd-id`, and anything under `/proc`, `/sys`, `/dev`) are
+logged and skipped — a bad entry never blocks boot.
 
 ### Inspecting changes
 
