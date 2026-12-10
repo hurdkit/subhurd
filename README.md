@@ -1,13 +1,15 @@
 # subhurd
 
 Tools for running ephemeral and persistent GNU/Hurd subhurds on one
-top-level Hurd system (for example, in a single QEMU VM). Subhurds share one
-base disk or device through a copy-on-write delta store, avoiding per-subhurd
-disk images.
+top-level Hurd system (for example, in a single QEMU VM). Each subhurd's
+root is a top-level overlayfs mount over the live top-level tree, with
+writes going to a per-subhurd upper directory in a sealed store — no
+per-subhurd disk images, and no second ext2fs interpreting the live
+top-level blocks.
 
 > **Note:** These tools target a GNU/Hurd environment. Building typically uses
 > an `x86_64-gnu` cross toolchain, and runtime behavior (including subhurd
-> boot, networking, and `tests/test-delta`) must be validated on a target Hurd
+> boot, networking, and `tests/smoke.py`) must be validated on a target Hurd
 > system.
 
 ## Quick start (on a target Hurd system)
@@ -38,14 +40,19 @@ make install DESTDIR=/
 
 ### 2. Configure before first use
 
-- **Delta store support:** `boot` must recognize `delta` as a store type.
-  Apply `patches/0001-libstore-delta-store.patch` to the Hurd source tree and
-  rebuild `boot`/`ext2fs.static` before running `subhurd-boot`; otherwise
-  `boot` rejects `delta: Invalid argument to --store-type`.
-- **Base root device:** `subhurd-boot` uses `dev:hd0s1` as the base store by
-  default; override with `SUBHURD_BASEDEV` (and the state directory with
-  `SUBHURD_BASE`) to match your system. `subhurd-diff` defaults to
-  `/dev/hd0s1` and can be overridden with `SUBHURD_BASEDEV`.
+- **Overlay artifacts (loose, in addition to the tools):**
+  `/hurd/overlayfs` (overlayfs.static, built in `~/src/overlayfs`),
+  a patch-0001 `ext2fs.static` (`--subhurd-root-port`; built by
+  `make bootstrap` into `build/ext2fs.static.patched`), and a
+  patch-0002 `startup` (overlay-auth registration;
+  `build/startup.static.patched`).
+  `subhurd-boot` fails loudly if `/hurd/overlayfs` is missing.
+  `SUBHURD_OVERLAYFS` / `SUBHURD_BOOTSTRAP` override their locations.
+- **Upper store:** per-subhurd state lives in
+  `$SUBHURD_UPPER_STORE/upper/<name>` (default
+  `/var/lib/subhurds/upper-store`), sealed at the store root; the
+  overlay mounts at `$SUBHURD_OVERLAY_MNT/<name>`
+  (`/var/lib/subhurds/mnt/<name>`).
 - **Networking (required before first `subhurd-add`):** run `subhurd-net-setup`
   as root. It installs `/dev/eth0m` bridged to `/dev/vnet0` and writes a
   fallback script. Without it, `subhurd-boot` fails with
@@ -66,7 +73,7 @@ subhurd-list
 ssh -p <port> localhost
 
 subhurd-diff demo           # snapshot of changes (optional)
-subhurd-del demo            # stop and remove the subhurd and its delta
+subhurd-del demo            # stop and remove the subhurd and its upper
 ```
 
 `subhurd-add` claims a slot, records configuration, boots the subhurd, and
@@ -95,7 +102,10 @@ when the session ends or times out. Omit `-a`/`-p` to use the default
 | Variable | Default | Used by |
 |----------|---------|---------|
 | `SUBHURD_BASE` | `/var/lib/subhurds` | all management scripts (`subhurd-add`, `subhurd-boot`, `subhurd-del`, `subhurd-diff`, `subhurd-list`, `subhurd-net-setup`) |
-| `SUBHURD_BASEDEV` | `dev:hd0s1` (`subhurd-boot`), `/dev/hd0s1` (`subhurd-diff`) | `subhurd-boot`, `subhurd-diff` |
+| `SUBHURD_UPPER_STORE` | `$SUBHURD_BASE/upper-store` | `subhurd-add`, `subhurd-del`, `subhurd-list`, `subhurd-diff`, `subhurd-gate` (sealed overlay store) |
+| `SUBHURD_OVERLAY_MNT` | `$SUBHURD_BASE/mnt` | `subhurd-boot`, `subhurd-del`, `subhurd-gate` |
+| `SUBHURD_OVERLAYFS` | `/hurd/overlayfs` | `subhurd-boot` (translator path) |
+| `SUBHURD_BOOTSTRAP` | `$SUBHURD_BASE/bootstrap.img` | `subhurd-boot` (bootstrap image) |
 | `SUBHURD_MAXSLOTS` | `63` | `subhurd-add`, `subhurd-gate` |
 | `SUBHURD_SSH_TIMEOUT` | `120` | `subhurd-add` (seconds to wait for sshd) |
 | `SUBHURD_TERM_GRACE` | `10` | `subhurd-del` (seconds before SIGKILL) |
@@ -110,19 +120,22 @@ which override these variables for nonstandard installations.
 
 ## How it works
 
-- **Delta-backed root:** `subhurd-boot` starts `boot` with a delta root store
-  (a shared base store plus a per-subhurd delta file under
-  `$SUBHURD_BASE/<name>/root.delta`). Clean blocks are read from the shared
-  base; modified blocks are written to the subhurd's sparse delta file.
+- **Overlay-backed root:** `subhurd-boot` starts the top-level overlayfs
+  translator (`subhurd-overlay-mount`) over the live top-level tree with
+  per-subhurd `upper/<name>`/`work/<name>` in the sealed store, then runs
+  `boot --file-root=<mount> -T file <bootstrap.img>`. The bootstrap
+  ext2fs is read-only; pid 1 (`subhurd-init`) seals the overlay port,
+  applies masks into the upper only, and execs `/hurd/startup` through
+  the overlay. Only the top-level ext2fs interprets the lower blocks.
 - **Persistent subhurds:** `subhurd-add` claims a slot, records configuration
   under `$SUBHURD_BASE/<name>/`, starts a host-local forwarder, boots the
   subhurd, and waits for sshd.
 - **Ephemeral access:** `subhurd-gate` accepts SSH connections and serves each
   one with a freshly prepared subhurd, using per-subhurd directory and slot
   state rather than a central registry.
-- **Change inspection:** `subhurd-diff` materializes a merged view from the
-  base device and a subhurd's delta to produce a snapshot of modified/added
-  files and deleted paths.
+- **Change inspection:** `subhurd-diff` walks the subhurd's upper
+  directory (the modified-files tree; whiteouts become `.deleted`)
+  to produce a snapshot of modified/added files and deleted paths.
 
 ```mermaid
 flowchart TB
@@ -139,14 +152,14 @@ flowchart TB
 
       subgraph P1["Subhurd 'demo'"]
         P1State[("/var/lib/subhurds/demo/\nconfig, pids")]
-        P1Delta[("demo root.delta")]
+        P1Delta[("upper/demo")]
         P1Fwd["tcpsplice -l\n127.0.0.1:&lt;port A&gt;"]
         P1Svc["Booted subhurd\n(services, e.g. sshd)"]
       end
 
       subgraph P2["Subhurd 'build'"]
         P2State[("/var/lib/subhurds/build/\nconfig, pids")]
-        P2Delta[("build root.delta")]
+        P2Delta[("upper/build")]
         P2Fwd["tcpsplice -l\n127.0.0.1:&lt;port B&gt;"]
         P2Svc["Booted subhurd\n(services, e.g. sshd)"]
       end
@@ -163,13 +176,13 @@ flowchart TB
       Gate["subhurd-gate\nlisten &lt;addr&gt;:&lt;port&gt;"]
 
       subgraph E1["Session 1"]
-        E1Delta[("session root.delta")]
+        E1Delta[("upper/eph-...")]
         E1Bridge["tcpsplice (stdio bridge)"]
         E1Svc["Ephemeral subhurd\n(services, e.g. sshd)"]
       end
 
       subgraph E2["Session 2"]
-        E2Delta[("session root.delta")]
+        E2Delta[("upper/eph-...")]
         E2Bridge["tcpsplice (stdio bridge)"]
         E2Svc["Ephemeral subhurd\n(services, e.g. sshd)"]
       end
@@ -203,18 +216,22 @@ flowchart TB
   Base -->|clean blocks| E2Svc
   E2Delta -->|dirty blocks/writes| E2Svc
 
-  Base -.-> Diff
   P1Delta -. "selected subhurd" .-> Diff
+  P2Delta -.-> Diff
+  E1Delta -.-> Diff
 ```
 
 ## Repository layout
 
-- `delta/delta.c` - libstore delta class. Reads come from a read-only base
-  unless a block is marked dirty in the per-subhurd bitmap; writes go to a
-  sparse delta file. Store spec: `delta:base=<store-spec>:file=<path>[:ro]`.
-- `subhurd-init.c` - PID 1 wrapper for subhurds. On the first boot of a delta
-  it applies identity/mask setup, then execs `/hurd/init`; later boots of the
-  same delta reuse its state.
+- `subhurd-overlay-mount.c` - top-level overlayfs launcher: seals the
+  upper store, creates `upper/<name>`/`work/<name>`, seeds whiteouts,
+  starts `/hurd/overlayfs` on the mount point.
+- `mkbootstrap.py` - builds the bootstrap ext2 image plus the patched
+  `ext2fs.static`/`startup` artifacts (via `make bootstrap`).
+- `subhurd-init.c` - PID 1 wrapper for subhurds. On the first boot of
+  an upper it applies identity/mask setup through the sealed overlay,
+  then execs `/hurd/startup`; later boots of the same upper reuse its
+  state.
 - `subhurd-gate.c` - ephemeral SSH gatekeeper that serves each incoming SSH
   connection with a fresh subhurd (default listen address `127.0.0.1:3333`).
 - `tcpsplice.c` - TCP splice helper for persistent forwarding (listen mode) and
@@ -223,10 +240,11 @@ flowchart TB
   `subhurd-diff`, `subhurd-net-setup` - management and runtime scripts.
 - `subhurd.boot` - boot script used by `boot` (runs `ext2fs` with
   `/hurd/subhurd-init` as the boot init program).
-- `tests/` - `test-delta.c` (delta store unit test, intended for the target
-  environment) and `test-init.c` (host-side check for `subhurd-init` behavior).
-- `patches/0001-libstore-delta-store.patch` - in-tree libstore registration
-  patch for later integration; the delta store is currently built out of tree.
+- `tests/` - `smoke.py` (full-stack overlay gate on a throwaway VM)
+  and `test-init.c` (host-side check for `subhurd-init` behavior).
+- `patches/` - 0001 boot `--file-root` + libdiskfs
+  `--subhurd-root-port` forwarding, 0002 startup
+  overlay-auth registration (cross-auth relay). See `patches/README`.
 
 ## Prerequisites
 
@@ -247,13 +265,14 @@ Override defaults with `make PREFIX=/path HURDKIT_DIR=/path (or HURD=/path)`.
   translator/multiplexer support)
 - Common utilities such as `bash`/`sh`, `coreutils` (including `md5sum`),
   `awk`, `sed`, `ps`, and networking tools
-- `subhurd-diff` also uses `debugfs`, `dd`, `od`, `diff`, and `mktemp`
+- `subhurd-diff` uses plain `find`/`cp -a`/`showtrans` over the upper
 
 ## Build and packaging
 
 ```sh
-make            # cross-build tools/tests and syntax-check scripts
+make            # cross-build tools, bootstrap image, syntax-check scripts
 make check      # host-side checks (tests/test-init, sh -n, ELF listing)
+make bootstrap  # rebuild bootstrap.img + patched ext2fs/startup artifacts
 ```
 
 `make` and `make check` do not boot or run subhurds. Built binaries target the
@@ -263,9 +282,18 @@ Hurd environment, not the build host.
 make deb        # build build/subhurd-tools_<version>_<arch>.deb
 ```
 
-Build on the target system when possible so the package architecture matches.
-When cross-packaging, set `DEB_ARCH` to the value reported by the target
-system's `dpkg --print-architecture`.
+The payload is Hurd ELF regardless of build host, so the package
+architecture defaults to `hurd-amd64`. Override with `DEB_ARCH=` only if
+the target's `dpkg --print-architecture` reports a different name.
+Install inside the VM with `dpkg -i build/subhurd-tools_*.deb`, or
+extract its payload (`dpkg-deb -x`, as the smoke harness does: a full
+`dpkg -i` currently wedges the Hurd guest under dpkg's task churn —
+known proc fragility — even with `--no-triggers`). `make smoke
+--no-deb` falls back to copying loose files. The package installs
+the same tree as
+`make install`: tools under `/var/lib/subhurds/bin/`, the boot script
+at `/var/lib/subhurds/subhurd.boot`, and the pid-1 wrapper at
+`/hurd/subhurd-init`.
 
 ## Install and configuration
 
@@ -279,9 +307,9 @@ make install DESTDIR=/path/to/root  # stage files
 ```
 
 `make install` installs the already built files from this tree (run `make`
-first). `subhurd.boot` uses stock libdiskfs startup options available on this
-tree (`--boot-init-program`, `--boot-command-line`) with
-`/hurd/ext2fs.static`.
+first), including `bootstrap.img`. It does NOT install overlayfs, the
+patched `ext2fs.static`, or the patched `startup` — those are loose
+artifacts deployed separately (see Configure).
 
 Installed commands are placed in `$SUBHURD_BASE/bin/` and are not added to
 `PATH` automatically.
@@ -294,23 +322,27 @@ central registry):
 - `bin/` - installed tools and scripts
 - `.slots/` - slot claim markers used to allocate subhurd slots
 - `subhurd.boot` - boot script used by `boot`
-- `<name>/` - per-subhurd state (for example `config`, `pids/`, and
-  `root.delta`; additional output such as `modified/` may appear here)
+- `<name>/` - per-subhurd state (`config`, `pids/`, optional
+  `extra-mask`; `modified/` may appear here)
+- `upper-store/upper/<name>`, `upper-store/work/<name>` - the overlay
+  upper/work for each subhurd
+- `mnt/<name>/` - overlay mount point (translator target)
+- `bootstrap.img` - read-only bootstrap ext2 image (pid-1 carrier)
 - `net-fallback.sh` - fallback script written by `subhurd-net-setup` (after it
   is run)
 
 `/hurd/subhurd-init` is installed as the subhurd PID 1 wrapper.
 
-### Base root device
+### Upper store and mount points
 
-Before starting subhurds, verify the base root device configuration:
-
-- `subhurd-boot` uses `dev:hd0s1` as the base store by default. Override with
-  `SUBHURD_BASEDEV` if your system uses a different root device; `SUBHURD_BASE`
-  overrides the `/var/lib/subhurds` state directory used by all the scripts.
-- `subhurd-diff` defaults to `/dev/hd0s1` as the base device. Override with
-  `SUBHURD_BASEDEV` (and override the subhurds directory with `SUBHURD_BASE` if
-  needed).
+Before starting subhurds, the overlay store must be reachable:
+`subhurd-overlay-mount` creates `$SUBHURD_UPPER_STORE` (default
+`/var/lib/subhurds/upper-store`) and seals its root port; per-subhurd
+`upper/<name>`/`work/<name>` live under the seal, and the mount point
+is `$SUBHURD_OVERLAY_MNT/<name>`. `SUBHURD_BASE` overrides the
+`/var/lib/subhurds` state directory used by all the scripts. There is
+no base-device setting (the lower is the live top-level tree). A stray
+legacy `root.delta` is ignored.
 
 ### Networking setup
 
@@ -391,8 +423,9 @@ subhurd-del NAME
   next `subhurd-add` that needs a free slot; restart a stale subhurd
   with `subhurd-add NAME` (no recreation), or remove it with
   `subhurd-del NAME`.
-- **`subhurd-del`:** stops subhurd-related processes, removes the subhurd's
-  directory (including its delta and recorded state), and releases its slot.
+- **`subhurd-del`:** stops the boot/splice helpers, goaways the overlay
+  mount (`settrans -g`, overlay pid as backstop), removes the subhurd's
+  directory AND its `upper/<name>`+`work/<name>`, and releases its slot.
   This discards the subhurd's changes.
 
 ### Ephemeral gateway
@@ -445,10 +478,10 @@ you intend to accept connections there.
 
 ### Masking identity and extra files
 
-On a fresh delta's first boot, `subhurd-init` replaces the top level's
-identity files in the subhurd's overlay (hostname, machine-id, network
+On a fresh upper's first boot, `subhurd-init` replaces the top level's
+identity files through the sealed overlay (hostname, machine-id, network
 config, locked passwords, fresh SSH host keys). Later boots of the same
-delta skip this, so persistent subhurds keep their identity.
+upper skip this, so persistent subhurds keep their identity.
 
 You can additionally truncate operator-chosen files to empty in the
 subhurd (the base image keeps its copy) with a mask list — one absolute
@@ -470,8 +503,8 @@ SUBHURD_MASK_FILE=/var/lib/subhurds/demo/extra-mask subhurd-boot demo 1 10.0.2.1
 ```
 
 `subhurd-add` copies the list to `$SUBHURD_BASE/<name>/extra-mask`
-because `subhurd-init` reads it *inside* the subhurd, through the delta
-overlay. Masks apply on first boot only. Missing, non-absolute, or
+because `subhurd-init` reads it *inside* the subhurd, through the overlay
+merged view. Masks apply on first boot only. Missing, non-absolute, or
 refused paths (boot-critical files such as `/etc/init.d/urandom`,
 `/etc/subhurd-id`, and anything under `/proc`, `/sys`, `/dev`) are
 logged and skipped — a bad entry never blocks boot.
@@ -482,13 +515,12 @@ logged and skipped — a bad entry never blocks boot.
 subhurd-diff NAME [OUTDIR]
 ```
 
-- Produces a snapshot of files changed in the subhurd's delta relative to the
-  base device (default output: `$SUBHURD_BASE/<name>/modified`).
-- Records deleted paths in `<OUTDIR>/.deleted`.
-- Uses `/dev/hd0s1` as the base device by default. Override with
-  `SUBHURD_BASEDEV`; override the subhurds directory with `SUBHURD_BASE`.
-- Requires `debugfs` to be able to walk the base filesystem. Extraction can
-  fail depending on the base filesystem or journal state.
+- Walks the subhurd's overlay upper (default output:
+  `$SUBHURD_BASE/<name>/modified`): every upper file/dir/symlink is
+  copied out at its original path.
+- Records whiteouts (deleted paths) in `<OUTDIR>/.deleted`, never copied;
+  opaque dirs note their path there contents-wise.
+- No base device needed (the upper is walked directly).
 
 ### Low-level forwarding helper
 
@@ -505,14 +537,17 @@ tcpsplice <target-ip:port>
 
 ## Troubleshooting
 
-- **`boot: delta: Invalid argument to --store-type`:** the delta store class
-  is not registered in this system's `boot`. Apply
-  `patches/0001-libstore-delta-store.patch` to the Hurd source tree and rebuild
-  `boot`/`ext2fs.static` before running `subhurd-boot`.
-- **`subhurd-add` times out waiting for SSH:** verify the base device in
-  `subhurd-boot`, networking/mux/pfinet setup, and that the subhurd can boot
-  and provide an SSH service. Check the subhurd's state under
-  `$SUBHURD_BASE/<name>/` and clean up with `subhurd-del NAME` if needed.
+- **`subhurd-boot: overlayfs translator not found`:** deploy
+  `overlayfs.static` to `/hurd/overlayfs` (or set `SUBHURD_OVERLAYFS`).
+- **Child hangs after `still waiting for: none!`:** the guest's stock
+  `/hurd/startup` cannot reauth through the overlay (cross-auth
+  rendezvous). Deploy the patch-0002 `startup.static.patched` to
+  `/hurd/startup` (see `make bootstrap`).
+- **`subhurd-add` times out waiting for SSH:** verify `/hurd/overlayfs`
+  and the patched servers are deployed, networking/mux/pfinet setup, and
+  that the subhurd can boot and provide an SSH service. Check the
+  subhurd's state under `$SUBHURD_BASE/<name>/` and clean up with
+  `subhurd-del NAME` if needed.
 - **`subhurd-list` shows `stale`:** recorded processes are no longer running.
   Inspect the subhurd's directory if you need to preserve data, then remove it
   with `subhurd-del NAME`.
@@ -521,11 +556,9 @@ tcpsplice <target-ip:port>
   additional subhurds. The gatekeeper may also reject connections when at
   capacity. The slot pool defaults to 63; override with `SUBHURD_MAXSLOTS`
   (must be set consistently for `subhurd-add` and `subhurd-gate`, and within
-  the gate's compile-time ceiling of 255).
-- **`subhurd-diff` fails or produces incomplete results:** confirm the correct
-  base device (`SUBHURD_BASEDEV`), ensure `debugfs` is available, and note that
-  extraction may fail if `debugfs` cannot walk the base filesystem in its
-  current state.
+  the gate's compile-time ceiling of 245).
+- **`subhurd-diff` fails or produces incomplete results:** for overlay
+  confirm `$SUBHURD_UPPER_STORE/upper/<name>` exists.
 - **Gateway unreachable:** confirm `subhurd-gate` is running, check the listen
   address/port (`-a`/`-p`), client reachability to that address, and that
   subhurd networking and required runtime resources are available.
@@ -538,11 +571,12 @@ tcpsplice <target-ip:port>
 
 ### Implemented
 
-- Delta store implementation and on-disk format handling (`delta/delta.c`)
+- Overlay-root boot path: `subhurd-overlay-mount` launcher (sealed
+  store, whiteout seeding), `boot --file-root` + libdiskfs forwarding
+  (patch 0001), bootstrap image (`mkbootstrap.py`), pid-1 seal handoff
 - Subhurd init wrapper, boot script, gatekeeper, TCP splice helper, and
-  management scripts
-- Installation layout, Debian packaging target, and out-of-tree libstore build
-  wiring
+  management scripts (add/del/list/diff over the upper store)
+- Installation layout and Debian packaging target (no delta-seed)
 
 ### Host-checked
 
@@ -550,11 +584,12 @@ tcpsplice <target-ip:port>
   artifacts
 - Host-side checks exercised so far include `subhurd-init` md5sum plumbing,
   `tcpsplice` listen/stdio and refused-target behavior, gatekeeper refusal and
-  boot-failure teardown paths, and `subhurd-diff` behavior on ext2 images
+  boot-failure teardown paths, and `subhurd-diff` behavior over overlay uppers
 
 ### Requires validation on a target Hurd system
 
-- Running `tests/test-delta` in the target environment
+- Running `tests/smoke.py` (overlay integration gate) in the target
+  environment
 - Actual subhurd boot and SSH connectivity
 - First-boot identity/mask application and reuse behavior for persistent
   subhurds
@@ -567,8 +602,8 @@ tcpsplice <target-ip:port>
 - Default slot-derived network and port assignments can be overridden for IP
   and host port when adding a subhurd, but slot/mux mapping remains part of the
   current scripts.
-- `subhurd-diff` is a snapshot workflow and may fail when `debugfs` cannot walk
-  the base filesystem in its current state.
+- `subhurd-diff` is a snapshot workflow over the upper; run it while
+  the subhurd is stopped for a consistent tree.
 - Network reconfiguration is sensitive: `subhurd-net-setup` prepares the
   multiplexer and fallback script, but the main `pfinet` re-point must be done
   manually and verified carefully.
@@ -579,9 +614,11 @@ tcpsplice <target-ip:port>
   or answer SSH in time.
 - Built binaries target Hurd; runtime behavior cannot be fully exercised on a
   non-Hurd build host.
-- Confirmed on a Debian/Hurd VM: `subhurd-net-setup` installs `/dev/eth0m`
-  successfully, but `subhurd-boot` then fails with
-  `delta: Invalid argument to --store-type` because the delta store class is
-  not registered in the VM's `boot` binary. Applying
-  `patches/0001-libstore-delta-store.patch` to Hurd source and rebuilding
-  `boot` is required before `subhurd-add` can complete.
+- Cross-auth reauth through the overlay is relayed by the overlay
+  itself (reauth.c: fsys_init-registered child auth handle): child
+  forks/execs complete against the child's auth. See the overlay
+  plan's cross-auth section.
+- Overlay nodes carrying a live active translator are retained while
+  the translator lives (by design — the node IS the translator's
+  home); teardown of retained nodes on translator death is a pending
+  follow-up, with `settrans -g` + kill as the current backstop.

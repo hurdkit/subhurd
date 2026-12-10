@@ -1,13 +1,18 @@
 #!/bin/bash
-# subhurd-list: directory listing plus config cats (05-scripts.md).
-# There is no registry: the directories are the record.  A row is stale
-# when its pids/splice (or pids/boot) is dead.  Stale slots are safe:
-# the next subhurd-add reclaims them automatically (restart the stale
-# subhurd with `subhurd-add NAME`, or remove it with `subhurd-del NAME`).
+# subhurd-list: directory listing plus config cats (05-scripts.md,
+# overlay plan §10).  There is no registry: the directories are the
+# record.  A row is stale when its pids/splice (or pids/boot) is dead.
+# Stale slots are safe: the next subhurd-add reclaims them
+# automatically (restart the stale subhurd with `subhurd-add NAME`,
+# or remove it with `subhurd-del NAME`).
+#
+# The size column is the overlay upper size: du of
+# $SUBHURD_UPPER_STORE/upper/<NAME> (0 when the upper is absent).
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
 
 printf '%-16s %-12s %-4s %-8s %-40s %-6s %s\n' \
-  NAME IP SLOT DELTA-KIB PORT MODE STATE
+  NAME IP SLOT UPPER-KIB PORT MODE STATE
 for d in $BASE/*/; do
   [ -f "$d/config" ] || continue
   NAME=${d%/}; NAME=${NAME##*/}
@@ -16,7 +21,10 @@ for d in $BASE/*/; do
   SLOT=$(awk '/^slot /{print $2}' "$d/config")
   PORT=$(awk '/^port /{print $2}' "$d/config")
   MODE=$(awk '/^mode /{print $2}' "$d/config")
-  KIB=$(du -sk "$d/root.delta" 2>/dev/null | cut -f1)
+  KIB=
+  if [ -d "$STORE/upper/$NAME" ]; then
+    KIB=$(du -sk "$STORE/upper/$NAME" 2>/dev/null | cut -f1)
+  fi
   STATE=
   if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot")" 2>/dev/null; then
     STATE=running

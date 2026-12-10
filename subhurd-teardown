@@ -1,0 +1,105 @@
+#!/bin/bash
+# subhurd-teardown NAME [--keep-upper]: stop a subhurd's processes
+# and overlay mount, in the one load-bearing order every caller
+# needs (plan §10):
+#
+#   splice pidfile TERM/KILL -> boot pidfile TERM/KILL -> sleep ->
+#   settrans -g MOUNT -> overlay pidfile TERM/KILL ->
+#   argv-matched overlay reap TERM, sleep, KILL
+#
+# subhurd-del (delete), subhurd-add's stale-reclaim branch (restart
+# in place) and subhurd-gate's ephemeral teardown all need exactly
+# this sequence; it used to exist in three drifted copies, and the
+# gate's copy lacked the argv reap, so a stale pidfile (the launcher
+# can write 0 when it cannot read the pid) let teardown delete the
+# upper store from under a live overlay.  One implementation here
+# keeps the order and the belt-and-braces reap in a single place.
+#
+# --keep-upper: restart semantics (subhurd-add stale reclaim).  The
+# per-subhurd directory, config and sealed-store upper/work are
+# PRESERVED; only processes and the mount are torn down.
+# Default: delete semantics are the CALLER's job after this script
+# (rm -rf of $DIR and upper/work, slot release) -- this script stops
+# processes and the mount only, so del and add share it unchanged.
+#
+# Every step is a no-op when that piece is already gone.  The argv
+# reap matches the exact launcher argv
+# (/overlayfs --lowerdir=/ --upperdir-under=upper/$NAME
+# --workdir-under=work/$NAME), so it cannot hit another subhurd.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
+
+NAME=${1:-}
+KEEP_UPPER=
+case "${2:-}" in
+  --keep-upper) KEEP_UPPER=1 ;;
+  '') ;;
+  *) echo "usage: subhurd-teardown NAME [--keep-upper]" >&2; exit 2 ;;
+esac
+[ -n "$NAME" ] || { echo "usage: subhurd-teardown NAME [--keep-upper]" >&2; exit 2; }
+DIR=$BASE/$NAME
+MOUNT=$MNT_ROOT/$NAME
+
+stop_pidfile () { # file: SIGTERM, SIGKILL after grace
+  [ -f "$1" ] || return 0
+  _pid=$(cat "$1" 2>/dev/null)
+  case "$_pid" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_pid" -gt 1 ] || return 0
+  kill -0 "$_pid" 2>/dev/null || return 0
+  kill -TERM "$_pid" 2>/dev/null || true
+  for _i in $(seq 1 20); do
+    kill -0 "$_pid" 2>/dev/null || return 0
+    sleep 0.5
+  done
+  kill -KILL "$_pid" 2>/dev/null || true
+}
+
+reap_overlay_by_argv () { # sig: TERM or KILL every live overlay for NAME
+  for p in /proc/[0-9]*; do
+    cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
+    [ -n "$cmd" ] || continue
+    case "$cmd" in
+      *"/overlayfs --lowerdir=/ --upperdir-under=upper/$NAME --workdir-under=work/$NAME"*)
+        kill -"$1" "${p#/proc/}" 2>/dev/null || true ;;
+    esac
+  done
+}
+
+# Splice argv reap (belt for a stale splice pidfile: an earlier
+# add whose splice died and was restarted by hand still listens on
+# the recorded port).  Matched by exact argv so only this
+# subhurd's splice is hit; PORT/IP come from the config.
+PORT=$(awk '/^port /{print $2}' "$DIR/config" 2>/dev/null)
+IP=$(awk '/^ip /{print $2}' "$DIR/config" 2>/dev/null)
+if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
+  for p in /proc/[0-9]*; do
+    cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
+    [ -n "$cmd" ] || continue
+    case "$cmd" in
+      *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
+        kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
+    esac
+  done
+fi
+
+# Splice and boot first: the child tasks hold the overlay root, so
+# fsys_goaway refuses EBUSY until they are gone.
+stop_pidfile "$DIR/pids/splice"
+stop_pidfile "$DIR/pids/boot"
+sleep 2
+if [ -d "$MOUNT" ]; then
+  timeout 30 settrans -g "$MOUNT" 2>/dev/null || true
+fi
+stop_pidfile "$DIR/pids/overlay"
+# Backstop: the pidfile can hold 0 and the goaway above refuses
+# EBUSY while a lingering child still holds the root, so the old
+# overlay can survive both.  Reap by exact argv match.
+reap_overlay_by_argv TERM
+sleep 1
+reap_overlay_by_argv KILL
+
+# --keep-upper is accepted for call-site readability (restart vs
+# delete intent); preservation itself is the caller's concern --
+# this script never removes $DIR or the store.
+:

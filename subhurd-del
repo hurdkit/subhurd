@@ -1,7 +1,14 @@
 #!/bin/bash
-# subhurd-del NAME: stop and delete a subhurd (05-scripts.md).
+# subhurd-del NAME: stop and delete a subhurd (05-scripts.md, overlay
+# plan §10).  Teardown order is load-bearing: kill the boot (child
+# tasks) FIRST, then goaway the overlay mount (child holds of the
+# overlay root would block fsys_goaway with EBUSY), kill the overlay
+# pid as backstop, then delete the per-subhurd directory, the slot,
+# and (this is a delete, not a stop) upper/<NAME> + work/<NAME> in
+# the sealed store.
 set -u
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
 NAME=${1:-}
 [ -n "$NAME" ] || { echo "usage: subhurd-del NAME" >&2; exit 2; }
 DIR=$BASE/$NAME
@@ -9,44 +16,16 @@ DIR=$BASE/$NAME
 [ -d "$DIR" ] || { echo "subhurd-del: no such subhurd $NAME" >&2; exit 1; }
 SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
 
-TERM_GRACE=${SUBHURD_TERM_GRACE:-10}
-stop_pid () { # file: SIGTERM, then SIGKILL after grace
-  [ -f "$1" ] || return 0
-  PID=$(cat "$1")
-  kill -TERM "$PID" 2>/dev/null || return 0
-  for i in $(seq 1 $((TERM_GRACE * 2))); do
-    kill -0 "$PID" 2>/dev/null || return 0
-    sleep 0.5
-  done
-  kill -KILL "$PID" 2>/dev/null || true
-}
+# Shared stop order (splice argv reap, splice/boot pidfiles,
+# goaway, overlay pidfile, argv reap): see subhurd-teardown.  This
+# script then owns the delete-only steps below.
+"$BASE/bin/subhurd-teardown" "$NAME"
 
-stop_pid "$DIR/pids/splice"
-# Belt for a stale splice pidfile (e.g. an earlier add whose splice
-# died and was restarted by hand): reap any live splice still
-# listening on this subhurd's port, matched by its exact argv, so
-# the port is truly free for the next add.  The pidfile path above
-# is the normal case; this only fires when the recorded pid is gone.
-PORT=$(awk '/^port /{print $2}' "$DIR/config")
-IP=$(awk '/^ip /{print $2}' "$DIR/config")
-if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
-  for p in /proc/[0-9]*; do
-    # Hurd procfs: a namespace task can vanish between glob and read;
-    # the input redirect fails before tr runs, so guard with test -r
-    # on a subshell-opened fd via cat in a group (errors suppressed).
-    cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
-    [ -n "$cmd" ] || continue
-    case "$cmd" in
-      *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
-        kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
-    esac
-  done
-fi
-stop_pid "$DIR/pids/boot"
-
-# Let the proc server reap the subhurd tasks.
-sleep 2
-
+sleep 1
 rm -rf "$DIR"
+# Ephemeral and persistent deletes both remove this subhurd's upper
+# (the successor to root.delta) and its work dir.  NEVER rm the
+# whole store from one delete (segments, other subhurds).
+rm -rf "$STORE/upper/$NAME" "$STORE/work/$NAME"
 [ -n "${SLOT:-}" ] && rmdir "$BASE/.slots/$SLOT" 2>/dev/null || true
 echo "subhurd $NAME deleted"

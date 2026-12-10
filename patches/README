@@ -1,0 +1,17 @@
+# subhurd Hurd patches
+
+Local patches applied to copies of the pinned `3p/hurd` tree (which
+is never modified in place). Numbers are stable; retired features
+are deleted, not renumbered-around.
+
+| Patch | File(s) | Purpose | Applied by |
+|---|---|---|---|
+| 0001 | `libdiskfs/boot-start.c`, `libdiskfs/opts-std-startup.c` | `boot --file-root`: hand the overlay root port to the bootstrap fs; forward `--subhurd-root-port`/`--subhurd-overlay-port` and the kernel task to pid 1 (`/hurd/subhurd-init`, then `/hurd/startup`) | `Makefile` BOOT_BUILD (into `boot`) and `mkbootstrap.py` (into hurdkit build-copy libdiskfs → `ext2fs.static`) |
+| 0002 | `startup/startup.c` | Accept `--subhurd-overlay-port`; register the child's auth+proc handles on the overlay via `fsys_init` (cross-auth relay registration) | `mkbootstrap.py` (transiently, into hurdkit build copy → `startup.static`, restored pristine after) |
+
+Retired: former 0001 (libstore delta class), the MSI-stub patch
+(needed only while the toolchain-installed `device.defs` declared
+MSI routines our gnumach does not export; fixed by installing our
+`device.defs` from `3p/gnumach`), and 0004 (startup skip-reauth
+stopgap) were removed with the delta-store design; see git
+history.

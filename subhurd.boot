@@ -1,28 +1,33 @@
 #!/bin/sh
-# subhurd.boot: custom boot script for subhurds (05-scripts.md).
+# subhurd.boot: custom boot script for subhurds (05-scripts.md, overlay
+# plan §10).
 #
-# The default script's ext2fs line, minus --readonly and plus --writable:
-# libdiskfs mounts a bootstrap filesystem read-only by default, and the
-# delta store owns base writes, so ext2fs must be writable or nothing
-# (not even subhurd-init's mask) reaches the delta.  --boot-command makes
-# the fs exec /hurd/subhurd-init as pid 1 with NAME and IP as its
-# arguments instead of /hurd/init.
+# The child's root is the top-level overlayfs mounted at
+# $SUBHURD_OVERLAY_MNT/<NAME> (default /var/lib/subhurds/mnt/<NAME>),
+# resolved by `boot --file-root` in the TOP-LEVEL namespace and handed
+# to the bootstrap fs as --subhurd-root-port=${subhurd-root}.  The
+# bootstrap fs is the read-only ext2 image (static subhurd-init +
+# empty /servers/exec at /var/lib/subhurds/bootstrap.img) given to
+# `boot` as its own -T file DEVICE; the child opens it here as
+# `-T device ${root-device}` (pseudo-root), never by path.
+#
+# libdiskfs forwards --subhurd-root-port to pid 1 by argv (patch 0001,
+# --kernel-task pattern).  subhurd-init captures the bootstrap exec
+# server first, seals the overlay port, installs it as CRDIR+CWDIR,
+# applies masks into the upper only, then execs /hurd/startup through
+# the overlay.  --readonly is load-bearing: the bootstrap image is
+# read-only, and all child writes go to the overlay upper, not to it.
+#
 # --boot-command consumes the remaining script-line arguments as the
-# init command line (libdiskfs opts-std-startup.c); there is no
+# pid-1 argv (libdiskfs opts-std-startup.c); there is no
 # --boot-command-line option in any Hurd tree, and an unknown option
 # kills the bootstrap ext2fs.static before anything is mounted.  The
 # $(task-create)/$(task-resume) tokens are consumed by the boot script
-# parser and pass no arguments, so they stay last.  The variables come
-# from subhurd-boot's -c line; the fs execs the wrapper, which applies
-# the mask list and execs /hurd/init.
-#
-# IMPORTANT: with --boot-command set, libdiskfs builds the init argv
-# ONLY from this script line (boot-start.c: argz_create of
-# _diskfs_boot_command); the --multiboot-command-line (${kernel-command-line}
-# above, i.e. subhurd-boot's -c line) is ignored for argv purposes.
-# Extra subhurd-init arguments (currently --mask-file=) must therefore
-# be substituted into this line itself -- see ${subhurd.mask}, which
-# subhurd-boot replaces with "--mask-file=PATH" or "" before exec.
+# parser and pass no arguments, so they stay last.  ${subhurd.name} /
+# ${subhurd.ip} / ${subhurd.mask} are substituted by subhurd-boot
+# itself (sed on this template) before `boot` sees the script -- they
+# are NOT boot variables.  The kernel-command-line (-c) only feeds
+# /hurd/startup's own parsing; it does not reach pid 1.
 
-/hurd/ext2fs.static --writable --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --kernel-task=${kernel-task} --exec-server-task=${exec-task} -T device ${root-device} --boot-command /hurd/subhurd-init ${subhurd.name} ${subhurd.ip} ${subhurd.mask} $(task-create) $(task-resume)
+/hurd/ext2fs.static --readonly --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --kernel-task=${kernel-task} --exec-server-task=${exec-task} --subhurd-root-port=${subhurd-root} --subhurd-overlay-port=${subhurd-overlay} -T device ${root-device} --boot-command /hurd/subhurd-init ${subhurd.name} ${subhurd.ip} ${subhurd.mask} $(task-create) $(task-resume)
 /hurd/exec.static $(exec-task=task-create)

@@ -1,0 +1,66 @@
+--- a/startup/startup.c
++++ b/startup/startup.c
+@@ -75,6 +75,7 @@
+ const char *argp_program_version = STANDARD_HURD_VERSION (startup);
+ 
+ #define OPT_KERNEL_TASK	-1
++#define OPT_SUBHURD_OVERLAY_PORT	-2
+ 
+ #define _SERVERS_SHUTDOWN	_SERVERS	"/shutdown"
+ 
+@@ -90,6 +91,7 @@
+   {"verbose",     'v', 0, 0, "be verbose"},
+   {0,             'x', 0, OPTION_HIDDEN},
+   {"kernel-task", OPT_KERNEL_TASK, "PORT"},
++  {"subhurd-overlay-port", OPT_SUBHURD_OVERLAY_PORT, "PORT"},
+   {0}
+ };
+ 
+@@ -150,6 +152,13 @@
+ static task_t authtask, proctask, fstask;
+ static task_t kernel_task;
+ 
++/* Subhurd overlay control port handed in by libdiskfs forwarding
++   (--subhurd-overlay-port=<name>): the fsys_init target on which
++   this startup registers the child's auth handle for the overlay's
++   cross-auth io_reauthenticate relay (see the call in
++   launch_core_servers).  MACH_PORT_NULL on a normal top-level boot. */
++static mach_port_t subhurd_overlay_port;
++
+ static mach_port_t default_ports[INIT_PORT_MAX];
+ static mach_port_t default_dtable[3];
+ static int default_ints[INIT_INT_MAX];
+@@ -728,6 +737,9 @@
+     case OPT_KERNEL_TASK:
+       kernel_task = atoi (arg);
+       break;
++    case OPT_SUBHURD_OVERLAY_PORT:
++      subhurd_overlay_port = atoi (arg);
++      break;
+     }
+   return 0;
+ }
+@@ -919,6 +931,23 @@
+   _hurd_port_set (&_hurd_ports[INIT_PORT_AUTH], authserver);
+   _hurd_port_set (&_hurd_ports[INIT_PORT_PROC], procserver);
+ 
++  /* Subhurd overlay boot: register the child's auth handle on the
++     overlay control port so its io_reauthenticate relay can complete
++     rendezvous against this auth server as well as the top level's
++     (cross-auth fix; subhurd plan).  Best-effort: a failure leaves
++     the relay top-only and child forks hang as before -- log and
++     continue rather than aborting the boot. */
++  if (MACH_PORT_VALID (subhurd_overlay_port))
++    {
++      error_t oerr = fsys_init (subhurd_overlay_port,
++				procserver, MACH_MSG_TYPE_COPY_SEND,
++				authserver);
++      if (oerr)
++	error (0, oerr, "register child auth on overlay");
++      mach_port_deallocate (mach_task_self (), subhurd_overlay_port);
++      subhurd_overlay_port = MACH_PORT_NULL;
++    }
++
+   /* Do NOT run _hurd_proc_init!  That will start signals, which we do not
+      want.  We listen to our own message port.  Tell the proc server where
+      our args and environment are.  */

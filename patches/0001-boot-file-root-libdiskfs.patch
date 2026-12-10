@@ -1,0 +1,263 @@
+--- a/boot/boot.c
++++ b/boot/boot.c
+@@ -272,6 +272,7 @@
+ 
+ #define OPT_PRIVILEGED	-1
+ #define OPT_BOOT_SCRIPT	-2
++#define OPT_FILE_ROOT		-3
+ 
+ static struct argp_option options[] =
+ {
+@@ -292,6 +293,9 @@
+     "Do not disable terminal signals, so you can suspend and interrupt boot"},
+   { "device",	   'f', "SUBHURD_NAME=DEVICE_FILE", 0,
+     "Pass the given DEVICE_FILE to the Subhurd as device SUBHURD_NAME"},
++  { "file-root", OPT_FILE_ROOT, "PATH", 0,
++    "Resolve PATH in this namespace and pass it to the subhurd as a "
++    "file-root port (${subhurd-root})"},
+   { "privileged", OPT_PRIVILEGED, NULL, 0,
+     "Allow the subhurd to access privileged kernel ports"},
+   { 0 }
+@@ -354,6 +358,31 @@
+   return NULL;
+ }
+ 
++/* File-root pass through (subhurd overlay plan §7): resolve PATH in
++   boot's top-level namespace, keep the send right, and expose it as
++   the VAL_PORT boot-script variable subhurd-root.  Resolving at
++   option time (like add_dev_map) fails loudly before any task is
++   created if the mount is missing.  The underlying (O_NOTRANS) node
++   is kept as well: file_get_translator_cntl on the through-
++   translation port fails (active-only record), so the translator
++   control port for the cross-auth relay is derived from the
++   underlying node and exposed as subhurd-overlay. */
++static file_t file_root_port = MACH_PORT_NULL;
++static file_t file_root_under_port = MACH_PORT_NULL;
++
++static void
++set_file_root (const char *path)
++{
++  if (MACH_PORT_VALID (file_root_port))
++    error (1, 0, "--file-root given twice");
++  file_root_port = file_name_lookup (path, 0, 0);
++  if (! MACH_PORT_VALID (file_root_port))
++    error (1, errno, "%s", path);
++  file_root_under_port = file_name_lookup (path, O_NOTRANS, 0);
++  if (! MACH_PORT_VALID (file_root_under_port))
++    error (1, errno, "%s (underlying)", path);
++}
++
+ static error_t
+ parse_opt (int key, char *arg, struct argp_state *state)
+ {
+@@ -389,6 +418,10 @@
+       add_dev_map (arg, dev_file+1);
+       break;
+ 
++    case OPT_FILE_ROOT:
++      set_file_root (arg);
++      break;
++
+     case OPT_PRIVILEGED:
+       want_privileged = 1;
+       break;
+@@ -656,7 +689,13 @@
+     }
+ 
+   /* Initialize boot script variables.  */
+-  if (boot_script_set_variable ("host-port", VAL_PORT,
++  if ((file_root_port != MACH_PORT_NULL
++       && boot_script_set_variable ("subhurd-root", VAL_PORT,
++				    file_root_port))
++      || (file_root_under_port != MACH_PORT_NULL
++	  && boot_script_set_variable ("subhurd-overlay", VAL_PORT,
++				       file_root_under_port))
++      || boot_script_set_variable ("host-port", VAL_PORT,
+                                 privileged
+                                 ? privileged_host_port
+ 				: pseudo_privileged_host_port)
+@@ -1358,6 +1397,7 @@
+   return D_INVALID_OPERATION;
+ }
+ 
++
+ 
+ /* Implementation of notify interface */
+ kern_return_t
+--- a/libdiskfs/boot-start.c
++++ b/libdiskfs/boot-start.c
+@@ -45,6 +45,13 @@
+ static mach_port_t diskfs_exec_ctl;
+ extern task_t diskfs_exec_server_task;
+ extern task_t diskfs_kernel_task;
++extern mach_port_t diskfs_subhurd_root_port;
++extern mach_port_t diskfs_subhurd_overlay_port;
++/* Saved copy for the essential-task lookup in diskfs_set_bootstrap_ok
++   (the forwarding code below nulls diskfs_subhurd_root_port after
++   handing it to pid 1, but this task still needs it to find
++   /servers/startup under the overlay root). */
++static mach_port_t diskfs_subhurd_root_for_lookup = MACH_PORT_NULL;
+ static task_t parent_task = MACH_PORT_NULL;
+ 
+ static pthread_mutex_t execstartlock;
+@@ -258,6 +265,80 @@
+       assert_perror_backtrace (err);
+     }
+ 
++  /* Subhurd overlay root (plan §7): same argv pattern as
++     --kernel-task above.  Forwarding by argv, not by preloading
++     CRDIR/CWDIR, keeps pid 1's CRDIR on this bootstrap root until
++     it has captured the bootstrap exec server (plan §9 ordering).  */
++  if (MACH_PORT_VALID (diskfs_subhurd_root_port))
++    {
++      mach_port_t root_name = MACH_PORT_NULL;
++      char buf[32];
++      int len;
++
++      /* COPY_SEND, not MOVE_SEND: a failed attempt on an occupied
++	 name (the kernel-task insert above takes the first name) must
++	 not consume the source right, or the retry has nothing left
++	 to insert and fails with KERN_INVALID_RIGHT.  The spare
++	 reference left in this task is harmless.  */
++      do
++        {
++          root_name += 1;
++          err = mach_port_insert_right (newt, root_name,
++                                        diskfs_subhurd_root_port,
++                                        MACH_MSG_TYPE_COPY_SEND);
++        }
++      while (err == KERN_NAME_EXISTS);
++      /* Keep a copy for this task's own /servers/startup lookup. */
++      diskfs_subhurd_root_for_lookup = diskfs_subhurd_root_port;
++      diskfs_subhurd_root_port = MACH_PORT_NULL;
++
++      len = snprintf (buf, sizeof buf, "--subhurd-root-port=%u", root_name);
++      assert_backtrace (len > 0);
++      assert_backtrace ((size_t) len < sizeof buf);
++      err = argz_insert (&exec_argv, &exec_argvlen,
++                         argz_next (exec_argv, exec_argvlen, exec_argv), buf);
++      assert_perror_backtrace (err);
++
++      /* Overlay control port for the cross-auth relay (plan pending
++	 fix): the fsys_init target startup registers the child's auth
++	 handle on.  diskfs_subhurd_overlay_port holds the UNDERLYING
++	 (O_NOTRANS) mount-point node from boot's subhurd-overlay
++	 variable -- file_get_translator_cntl fails on the through-
++	 translation root port (active-only record), so the control
++	 port is derived here from the underlying node instead.
++	 Failure is non-fatal: without it the relay simply stays
++	 top-only and child forks hang as before. */
++      if (MACH_PORT_VALID (diskfs_subhurd_overlay_port))
++	{
++	  mach_port_t ovl_name = MACH_PORT_NULL;
++	  mach_port_t ctl = MACH_PORT_NULL;
++	  err = file_get_translator_cntl (diskfs_subhurd_overlay_port, &ctl);
++	  if (!err && MACH_PORT_VALID (ctl))
++	    {
++	      do
++		{
++		  ovl_name += 1;
++		  err = mach_port_insert_right (newt, ovl_name, ctl,
++						MACH_MSG_TYPE_COPY_SEND);
++		}
++	      while (err == KERN_NAME_EXISTS);
++	      if (!err)
++		{
++		  len = snprintf (buf, sizeof buf,
++				  "--subhurd-overlay-port=%u", ovl_name);
++		  assert_backtrace (len > 0);
++		  assert_backtrace ((size_t) len < sizeof buf);
++		  err = argz_insert (&exec_argv, &exec_argvlen,
++				     argz_next (exec_argv, exec_argvlen,
++						exec_argv), buf);
++		  assert_perror_backtrace (err);
++		}
++	    }
++	  if (MACH_PORT_VALID (ctl))
++	    mach_port_deallocate (mach_task_self (), ctl);
++	}
++    }
++
+   initname = exec_argv;
+   while (*initname == '/')
+     initname++;
+@@ -656,7 +737,33 @@
+ 			 diskfs_server_version);
+   mach_port_deallocate (mach_task_self (), procserver);
+ 
+-  startup = file_name_lookup (_SERVERS_STARTUP, 0, 0);
++  /* Subhurd overlay boot: this filesystem's CRDIR is the bootstrap
++     image root, which has no /servers/startup; the real (overlay)
++     root is in diskfs_subhurd_root_port.  Look the startup server up
++     under the overlay root when one was handed in.  The port was
++     consumed (nulled) when forwarded to pid 1, so re-derive it from
++     the saved copy kept for this lookup. */
++  startup = MACH_PORT_NULL;
++  if (MACH_PORT_VALID (diskfs_subhurd_root_for_lookup))
++    {
++      retry_type tretry;
++      string_t tname;
++      /* _SERVERS_STARTUP is absolute; strip the leading slash and
++	 look up relative to the overlay root port. */
++      const char *rel = _SERVERS_STARTUP;
++      while (*rel == '/')
++	rel++;
++      file_t sroot = diskfs_subhurd_root_for_lookup;
++      error_t terr = dir_lookup (sroot, (char *) rel, 0, 0, &tretry, tname,
++				 &startup);
++      if (terr)
++	{
++	  startup = MACH_PORT_NULL;
++	  errno = terr;
++	}
++    }
++  if (!MACH_PORT_VALID (startup))
++    startup = file_name_lookup (_SERVERS_STARTUP, 0, 0);
+   if (startup == MACH_PORT_NULL)
+     error (0, errno, "%s", _SERVERS_STARTUP);
+   else
+--- a/libdiskfs/opts-std-startup.c
++++ b/libdiskfs/opts-std-startup.c
+@@ -36,6 +36,13 @@
+ 
+ mach_port_t diskfs_exec_server_task = MACH_PORT_NULL;
+ mach_port_t diskfs_kernel_task = MACH_PORT_NULL;
++/* Subhurd overlay root port handed in by `boot --file-root' (plan
++   §7); forwarded to pid 1 by argv in boot-start.c.  */
++mach_port_t diskfs_subhurd_root_port = MACH_PORT_NULL;
++/* Subhurd overlay control port (fsys_init target for the cross-auth
++   relay, plan pending fix), derived from the overlay root in
++   boot-start.c and forwarded to pid 1 the same way.  */
++mach_port_t diskfs_subhurd_overlay_port = MACH_PORT_NULL;
+ 
+ /* ---------------------------------------------------------------- */
+ 
+@@ -47,6 +54,8 @@
+ #define OPT_BOOT_INIT_PROGRAM	(-6)
+ #define OPT_BOOT_PAUSE		(-7)
+ #define OPT_KERNEL_TASK		(-8)
++#define OPT_SUBHURD_ROOT_PORT	(-9)
++#define OPT_SUBHURD_OVERLAY_PORT	(-10)
+ 
+ static const struct argp_option
+ startup_options[] =
+@@ -71,6 +80,8 @@
+   {"device-master-port", OPT_DEVICE_MASTER_PORT, "PORT"},
+   {"exec-server-task",   OPT_EXEC_SERVER_TASK,   "PORT"},
+   {"kernel-task",        OPT_KERNEL_TASK,        "PORT"},
++  {"subhurd-root-port",  OPT_SUBHURD_ROOT_PORT,  "PORT"},
++  {"subhurd-overlay-port", OPT_SUBHURD_OVERLAY_PORT, "PORT"},
+ 
+   {0}
+ };
+@@ -123,6 +134,10 @@
+       diskfs_exec_server_task = atoi (arg); break;
+     case OPT_KERNEL_TASK:
+       diskfs_kernel_task = atoi (arg); break;
++    case OPT_SUBHURD_ROOT_PORT:
++      diskfs_subhurd_root_port = atoi (arg); break;
++    case OPT_SUBHURD_OVERLAY_PORT:
++      diskfs_subhurd_overlay_port = atoi (arg); break;
+     case OPT_BOOT_CMDLINE:
+       diskfs_boot_command_line = arg; break;
+     case OPT_BOOT_INIT_PROGRAM:

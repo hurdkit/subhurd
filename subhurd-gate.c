@@ -1,7 +1,8 @@
 /* subhurd-gate: ephemeral subhurd ssh gatekeeper (stuff/design/04).
 
    Listens on 127.0.0.1:3333 by default; each connection gets a fresh,
-   masked subhurd over tcp splice, destroyed on disconnect.  An
+   masked subhurd over an overlay root (the top-level overlayfs mount
+   started by subhurd-boot, plan §10), destroyed on disconnect.  An
    optional -m/SUBHURD_MASK_FILE list adds operator-chosen paths to
    truncate in every ephemeral subhurd on first boot (see
    subhurd-init.c's apply_extra_masks).  Keeps K
@@ -10,9 +11,9 @@
    pids/busy, so two connections can never get the same one.  State is
    the per-subhurd directory itself; there is no registry and no lock.
 
-   Runs as root (boot needs root to open the base device read-only);
-   the subhurds it creates stay unprivileged (`boot` is called without
-   --privileged).  */
+   Runs as root (subhurd-boot starts the overlay mount and `boot`
+   needs root to open its stores); the subhurds it creates stay
+   unprivileged (`boot` is called without --privileged).  */
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -36,7 +37,11 @@
 #define DEF_ADDR	"127.0.0.1"
 #define DEF_CAP		8
 #define DEF_IDLE	(2 * 3600)
-#define MAX_SLOTS	255	/* compile-time ceiling; runtime limit via SUBHURD_MAXSLOTS */
+/* Slot N addresses as 10.0.2.(N+10) (slot_ip(), subhurd-add), so
+   N+10 must stay <= 255: the compile-time ceiling is 245, not 255
+   (256+ would format an invalid "10.0.2.256").  Runtime limit via
+   SUBHURD_MAXSLOTS, clamped to this ceiling at startup. */
+#define MAX_SLOTS	245
 #define FIRST_SLOT	1
 /* Slot 5 maps to 10.0.2.15 (slot+10): the top-level guest's own
    address on eth0m/0 (QEMU slirp guest IP).  A subhurd allocated
@@ -112,13 +117,32 @@ config_get (const char *name, const char *key, char *val)
   return -1;
 }
 
+/* Run PROG with ARGS (NULL-terminated) in a child and wait.
+   fork/exec instead of system(): paths must never be interpreted
+   by a shell.  Returns the exit status, or -1 on fork failure. */
+static int
+run_and_wait (const char *prog, char *const args[])
+{
+  pid_t pid = fork ();
+  int status;
+  if (pid < 0)
+    return -1;
+  if (pid == 0)
+    {
+      execv (prog, args);
+      _exit (127);
+    }
+  while (waitpid (pid, &status, 0) < 0)
+    if (errno != EINTR)
+      return -1;
+  return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+}
+
 static void
 rm_rf (const char *path)
 {
-  char cmd[768];
-  int rc;
-  snprintf (cmd, sizeof cmd, "/bin/rm -rf -- %s", path);
-  rc = system (cmd);
+  char *args[] = { "/bin/rm", "-rf", "--", (char *) path, NULL };
+  int rc = run_and_wait ("/bin/rm", args);
   if (rc != 0)
     syslog (LOG_WARNING, "rm -rf %s: %d", path, rc);
 }
@@ -234,12 +258,9 @@ boot_eph (const char *name, int slot, const char *ip, int parked,
   char staged_mask[600] = "";
   if (mask_file)
     {
-      char cmd[1200];
+      char *args[] = { "/bin/cp", "--", mask_file, staged_mask, NULL };
       snprintf (staged_mask, sizeof staged_mask, "%s/extra-mask", dir);
-      if (strlen (staged_mask) + 32 >= sizeof staged_mask)
-	return -1;
-      snprintf (cmd, sizeof cmd, "/bin/cp -- %s %s", mask_file, staged_mask);
-      if (system (cmd) != 0)
+      if (run_and_wait ("/bin/cp", args) != 0)
 	{
 	  syslog (LOG_WARNING, "subhurd-gate: cannot stage mask file %s", mask_file);
 	  return -1;
@@ -311,8 +332,53 @@ boot_eph (const char *name, int slot, const char *ip, int parked,
   return 0;
 }
 
+/* Overlay store/mount roots (plan §10): upper/<NAME> and work/<NAME>
+   live under the sealed store; the mount point is
+   $SUBHURD_OVERLAY_MNT/<NAME>.  Resolved once in main (env
+   SUBHURD_UPPER_STORE / SUBHURD_OVERLAY_MNT, defaulting under
+   base_dir) so teardown removes exactly this subhurd's upper/work,
+   plus the mount goaway, in place of the retired root.delta. */
+static char *store_dir;
+static char *mnt_root;
+
+static void
+overlay_paths (const char *name, char *mount, size_t mountlen,
+	       char *upper, size_t upperlen,
+	       char *work, size_t worklen)
+{
+  snprintf (mount, mountlen, "%s/%s", mnt_root, name);
+  snprintf (upper, upperlen, "%s/upper/%s", store_dir, name);
+  snprintf (work, worklen, "%s/work/%s", store_dir, name);
+}
+
+/* Best-effort overlay teardown for NAME, via the shared
+   subhurd-teardown script (the one stop order: goaway, overlay
+   pidfile, argv reap TERM/KILL), then rm upper/work.  The caller
+   has already killed the boot (child) process, so no client still
+   holds the overlay root.  The argv reap matters here: the
+   launcher pidfile can hold 0, and without the reap this teardown
+   deleted the upper store from under a live overlay (the drift
+   that motivated the shared script).  fork/exec, not system():
+   the mount path must never be shell-interpreted. */
+static void
+overlay_teardown (const char *name)
+{
+  char mount[600], upper[600], work[600], path[768];
+  char *args[] = { "subhurd-teardown", (char *) name, NULL };
+
+  overlay_paths (name, mount, sizeof mount, upper, sizeof upper,
+		 work, sizeof work);
+  snprintf (path, sizeof path, "%s/bin/subhurd-teardown", base_dir);
+  args[0] = path;
+  if (run_and_wait (path, args) != 0)
+    syslog (LOG_WARNING, "subhurd-teardown %s failed (continuing)", name);
+  rm_rf (upper);
+  rm_rf (work);
+}
+
 /* Kill the boot process, let the proc server reap the subhurd tasks,
-   remove the directory and release the slot.  */
+   goaway the overlay mount and remove upper/work, remove the
+   directory and release the slot.  */
 static void
 teardown (const char *name, int slot, pid_t boot_pid, pid_t splice_pid)
 {
@@ -350,6 +416,7 @@ teardown (const char *name, int slot, pid_t boot_pid, pid_t splice_pid)
 	}
     }
   sleep (2);		/* proc server reaps the subhurd tasks */
+  overlay_teardown (name);
   snprintf (dir, sizeof dir, "%s/%s", base_dir, name);
   rm_rf (dir);
   snprintf (slotpath, sizeof slotpath, "%s/.slots/%d", base_dir, slot);
@@ -473,6 +540,10 @@ refill (int k, int cap)
 	    {
 	      char slotpath[64];
 	      snprintf (dir, sizeof dir, "%s/%s", base_dir, name);
+	      /* The failed boot may have created upper/work (and a
+		 live mount if boot got that far): tear the overlay
+		 down whole instead of leaking the store. */
+	      overlay_teardown (name);
 	      rm_rf (dir);
 	      snprintf (slotpath, sizeof slotpath, "%s/.slots/%d", base_dir,
 			slot);
@@ -483,8 +554,9 @@ refill (int k, int cap)
     }
 }
 
-/* Orphans of a crashed gatekeeper: kill every eph boot, remove every
-   eph directory, release slots nothing claims.  Persistent subhurds
+/* Orphans of a crashed gatekeeper: kill every eph boot, goaway its
+   overlay mount and remove upper/work, remove every eph directory,
+   release slots nothing claims.  Persistent subhurds
    (no eph- prefix) are untouched.  */
 static void
 sweep (void)
@@ -520,6 +592,10 @@ sweep (void)
 	  if (pid > 1)
 	    kill (pid, SIGTERM);
 	}
+      /* Brief reap window so the child releases the overlay root
+	 before goaway (same ordering as subhurd-del and teardown()). */
+      sleep (2);
+      overlay_teardown (e->d_name);
       snprintf (path, sizeof path, "%s/%s", base_dir, e->d_name);
       rm_rf (path);
     }
@@ -691,6 +767,24 @@ main (int argc, char **argv)
 
   if (! base_dir)
     base_dir = getenv ("SUBHURD_BASE") ?: "/var/lib/subhurds";
+  {
+    const char *st = getenv ("SUBHURD_UPPER_STORE");
+    const char *mn = getenv ("SUBHURD_OVERLAY_MNT");
+    char *def;
+    if (st && *st)
+      store_dir = strdup (st);
+    else if (asprintf (&def, "%s/upper-store", base_dir) >= 0)
+      store_dir = def;
+    if (mn && *mn)
+      mnt_root = strdup (mn);
+    else if (asprintf (&def, "%s/mnt", base_dir) >= 0)
+      mnt_root = def;
+    if (! store_dir || ! mnt_root)
+      {
+	syslog (LOG_ERR, "cannot allocate overlay store/mnt paths");
+	return 1;
+      }
+  }
   if (! boot_wrapper)
     boot_wrapper = getenv ("SUBHURD_BOOT") ?: "/var/lib/subhurds/bin/subhurd-boot";
   if (! tcpsplice)

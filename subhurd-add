@@ -1,18 +1,20 @@
 #!/bin/bash
 # subhurd-add NAME [--ip IP] [--port PORT] [--mask-file FILE]:
-# create and start a persistent subhurd (05-scripts.md).  Idempotent:
-# an existing running NAME reports its port; an existing stopped NAME
-# is started, not recreated.
+# create and start a persistent subhurd (05-scripts.md, overlay plan
+# §10).  Idempotent: an existing running NAME reports its port; an
+# existing stopped NAME is started, not recreated.
 #
 # --mask-file FILE: extra first-boot masks for subhurd-init (one
 # absolute path per line, '#' comments allowed; each path is
-# truncated to empty in the subhurd's delta on first boot only).
-# The file is copied to $BASE/<name>/extra-mask because subhurd-init
-# reads it inside the subhurd, through the delta overlay -- a path
-# on the top level alone would not resolve there.  Ignored when
-# restarting an already-masked subhurd (first boot only).
+# truncated to empty in the subhurd's overlay upper on first boot
+# only).  The file is copied to $BASE/<name>/extra-mask because
+# subhurd-init reads it inside the subhurd, through the overlay
+# merged view -- a path on the top level alone would not resolve
+# there.  Ignored when restarting an already-masked subhurd (first
+# boot only -- the /etc/subhurd-id marker in the upper decides).
 set -e
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
 
 NAME=
 IP=
@@ -55,6 +57,15 @@ if [ -d "$DIR" ]; then
   SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
   IP=$(awk '/^ip /{print $2}' "$DIR/config")
   PORT=$(awk '/^port /{print $2}' "$DIR/config")
+  # Leftover teardown (stale reclaim): the previous boot/splice
+  # died but the overlay mount (and possibly its child tasks) can
+  # outlive them.  Restarting on top of a live stale mount makes
+  # the launcher reuse it and boots a second child kernel against
+  # the first one's root -- the new child never comes up cleanly.
+  # Shared stop order via subhurd-teardown --keep-upper (DIR,
+  # config and the upper are preserved: restart of the same
+  # persistent identity, not a delete).
+  "$BASE/bin/subhurd-teardown" "$NAME" --keep-upper
   # Slot hygiene: a guest reboot can leave .slots/<n> missing or
   # stale.  Re-claim the recorded slot (mkdir is idempotent here:
   # if another live subhurd owns it, fail loudly instead of
@@ -111,14 +122,16 @@ fi
 # Stage (or re-stage) the extra-mask list where subhurd-init can read
 # it inside the subhurd (through the overlay).  First boot only
 # consumes it; the copy stays as the record of what was applied.
-# On a restart of an already-masked subhurd the new list is staged
-# for the next *fresh* delta life (subhurd-del + add); the running
-# delta ignores it via the marker -- say so instead of silently
-# dropping the operator's intent.
+# On a restart of an already-masked subhurd (marker present in the
+# upper) the new list applies only on a fresh upper (subhurd-del +
+# add) -- say so instead of silently dropping the operator's intent.
+# A stray root.delta (pre-overlay leftover) is ignored: the overlay
+# upper below is the only writable state, and patch 0001 (which
+# could read deltas) is gone.
 if [ -n "$MASK_FILE" ]; then
   cp "$MASK_FILE" "$DIR/extra-mask"
-  if [ -f "$DIR/root.delta" ]; then
-    echo "subhurd-add: note: $NAME already has a delta; new mask list staged at $DIR/extra-mask but applies only on a fresh delta (subhurd-del $NAME first)" >&2
+  if [ -f "$STORE/upper/$NAME/etc/subhurd-id" ]; then
+    echo "subhurd-add: note: $NAME already has an upper with a subhurd-id marker; new mask list staged at $DIR/extra-mask but applies only on a fresh upper (subhurd-del $NAME first)" >&2
   fi
 fi
 
@@ -130,9 +143,12 @@ fi
 $BASE/bin/tcpsplice -l 0.0.0.0:$PORT $IP:22 &
 echo $! > "$DIR/pids/splice"
 
-# The delta store initializes root.delta itself on first open.
-# Pass the staged mask list when present (fresh delta: subhurd-init
-# applies it on first boot; on a re-boot it is ignored via the marker).
+# The overlay launcher (run by subhurd-boot) creates upper/<NAME> +
+# work/<NAME> under the sealed store on first boot and seeds the
+# store/mnt whiteouts; an existing upper is reused as-is (persistent
+# identity).  Pass the staged mask list when present (fresh upper:
+# subhurd-init applies it on first boot; on a re-boot it is ignored
+# via the marker).
 if [ -f "$DIR/extra-mask" ]; then
   $BASE/bin/subhurd-boot "$NAME" "$SLOT" "$IP" --mask-file="$DIR/extra-mask" &
 else

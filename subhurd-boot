@@ -1,25 +1,34 @@
 #!/bin/sh
 # subhurd-boot NAME SLOT IP [--mask-file=PATH]: run `boot` for one
-# subhurd (05-scripts.md).
+# subhurd (05-scripts.md, overlay plan §10).
 #
-# The root store is the delta class over the live top-level root device;
-# the delta store opens the base read-only itself, so --readonly is gone
-# from the ext2fs line (subhurd.boot) and writes flow into the delta.
-# `boot` runs as root (it opens the base device); without --privileged
-# the subhurd itself gets pseudo ports only.
+# The child's root is the top-level overlayfs translator mounted at
+# $SUBHURD_OVERLAY_MNT/<NAME> (default /var/lib/subhurds/mnt/<NAME>)
+# over the live top-level root, with upper/work under the sealed store
+# ($SUBHURD_UPPER_STORE, default /var/lib/subhurds/upper-store).  This
+# script (1) starts-or-reuses the overlay mount via the
+# subhurd-overlay-mount launcher, (2) generates the boot script with
+# NAME/IP/mask substituted, and (3) execs `boot` with --file-root
+# pointing at the mount point, its own DEVICE = the bootstrap image,
+# and -f eth0=/dev/eth0m/<SLOT> for the mux fabric.  The delta store
+# path (-T delta, root.delta, delta-seed) is retired and gone.
 #
 # --mask-file=PATH (or $SUBHURD_MASK_FILE): extra per-first-boot masks
 # for subhurd-init, one absolute path per line.  The path must be
-# readable *inside* the subhurd (through the delta overlay);
-# subhurd-add copies the file to $BASE/<name>/extra-mask for this
-# reason.  It reaches subhurd-init as a --mask-file= argv token
-# substituted into the boot script line (${subhurd.mask} in
-# subhurd.boot): with --boot-command, libdiskfs argv comes only from
-# the script line, NOT from the -c multiboot command line below.
+# readable *inside* the subhurd, i.e. through the overlay merged view;
+# subhurd-add stages it at $BASE/<name>/extra-mask (per-subhurd dir on
+# the LOWER, visible through the overlay unless masked -- the seeded
+# whiteouts only hide the upper-store and mnt paths).  It reaches
+# subhurd-init as a --mask-file= argv token substituted into the boot
+# script line (${subhurd.mask} in subhurd.boot): with --boot-command,
+# libdiskfs argv comes only from the script line, NOT from the -c
+# multiboot command line below.
 #
-# The root-store spelling is fixed here (06 A1): boot's store argp takes
-# the class via -T and the rest as one positional name, and delta's name
-# is base=<store-spec>:file=<path>[:ro].
+# CRITICAL: this script must run in the TOP LEVEL (its CRDIR is the
+# top-level root).  The launcher resolves --lowerdir=/ under CRDIR; run
+# from inside a child it would mount that child's overlay as lower.
+# subhurd-add always runs in the top level, which is the only
+# supported caller.
 set -e
 
 NAME=$1
@@ -32,60 +41,44 @@ case "${4:-}" in
     *) echo "usage: subhurd-boot NAME SLOT IP [--mask-file=PATH]" >&2; exit 2 ;;
 esac
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
+BOOTSTRAP=${SUBHURD_BOOTSTRAP:-$BASE/bootstrap.img}
+OVERLAY=${SUBHURD_OVERLAYFS:-/hurd/overlayfs}
 
-# The delta base must be the same filesystem the top level booted from
-# (the whole disk is not it: the subhurd's ext2fs.static would find
-# bootloader bytes instead of an ext2 superblock and panic).  Derive the
-# partition from the kernel command line, which names the root store
-# (e.g. root=part:2:device:wd0); Hurd partition devnodes are named
-# /dev/DISKsPART and open through the file class without needing parted.
-derive_basedev () {
-    [ -r /proc/cmdline ] || return 1
-    for arg in $(cat /proc/cmdline); do
-	case "$arg" in
-	    root=part:*:device:*)
-		spec=${arg#root=}
-		part=${spec#part:}; part=${part%%:*}
-		disk=${spec##*:}
-		[ -e "/dev/${disk}s$part" ] || return 1
-		printf 'file:/dev/%ss%s\n' "$disk" "$part"
-		return 0
-		;;
-	esac
-    done
-    return 1
+[ -n "$NAME" ] && [ -n "$SLOT" ] && [ -n "$IP" ] || {
+    echo "usage: subhurd-boot NAME SLOT IP [--mask-file=PATH]" >&2; exit 2; }
+
+# The overlay translator must exist: fail loudly at mount time, not
+# with a child booted on a dead root (plan §6).  The launcher checks
+# this too; checking here gives the operator one clear message.
+[ -x "$OVERLAY" ] || {
+    echo "subhurd-boot: overlayfs translator not found at $OVERLAY (set SUBHURD_OVERLAYFS, or deploy overlayfs.static there)" >&2
+    exit 1
 }
 
-BASEDEV=${SUBHURD_BASEDEV:-}
-if [ -z "$BASEDEV" ]; then
-    BASEDEV=$(derive_basedev) || {
-	echo "subhurd-boot: cannot derive the base device from /proc/cmdline; set SUBHURD_BASEDEV (e.g. file:/dev/wd0s2)" >&2
-	exit 1
-    }
-fi
+# Start (or reuse) the overlay mount for NAME.  The launcher seeds
+# whiteouts on a fresh upper, seals the store, and prints the mount
+# path.  An existing live mount is reused as-is (idempotent restart:
+# persistent uppers keep their masks, host keys and state).
+MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME") || {
+    echo "subhurd-boot: overlay mount failed for $NAME" >&2
+    exit 1
+}
+[ -n "$MOUNT" ] || MOUNT=$MNT_ROOT/$NAME
 
-# The delta store reads the base device raw, behind the top-level fs's
-# page cache: whatever the top level has not flushed yet is invisible to
-# the subhurd (a freshly re-installed /hurd/subhurd-init looks like an
-# inode of garbage mode and ext2fs.static asserts).  Flush before
-# seeding and booting.
-sync
+# No delta-seed step (retired) and no base-device derivation: the
+# overlay upper IS the per-subhurd writable state, and the lower is
+# the live top-level tree resolved by the launcher under its CRDIR.
 
-# Seed a clean ext2 superblock into the delta before boot opens it for
-# real (delta/delta-seed.c): the top-level root is live, so its
-# superblock is dirty and the subhurd's ext2fs.static would force
-# itself read-only no matter what --writable says.
-$BASE/bin/delta-seed "base=$BASEDEV:file=$BASE/$NAME/root.delta"
-
-# Generate a custom boot script with NAME and IP hardcoded.  The
+# Generate the boot script with NAME/IP/mask hardcoded.  The
 # $(task-create)/$(task-resume) tokens stay: boot's script parser
 # consumes them, and a script line without $(task-create) has no task,
 # so boot_script_exec skips the command entirely and boot parks with
 # the fs never mounted.  The tokens never reach the module argv; what
-# does reach the booted init as argv[1] is libdiskfs's own
-# --kernel-task=N insertion (boot-start.c argz_insert), which
-# subhurd-init skips.
+# does reach pid 1 is libdiskfs's --kernel-task / --subhurd-root-port
+# insertion (boot-start.c argz_insert), which subhurd-init skips/scans.
 BOOTSCRIPT=$(mktemp /tmp/subhurd-boot.XXXXXX) || exit 1
+trap 'rm -f "$BOOTSCRIPT"' EXIT
 MASKARG=
 if [ -n "$MASK_FILE" ]; then
     # The path is substituted into the boot-script line (one argv
@@ -94,27 +87,30 @@ if [ -n "$MASK_FILE" ]; then
     case "$MASK_FILE" in
         *' '*|*'|'*|*'&'*|*'$'*|*'\\'*|*"'"*|*'"'*)
             echo "subhurd-boot: unsafe --mask-file path: $MASK_FILE" >&2
-            rm -f "$BOOTSCRIPT"; exit 2 ;;
+            exit 2 ;;
     esac
     MASKARG="--mask-file=$MASK_FILE"
 fi
 sed -e 's|\${subhurd\.name}|'"$NAME"'|g' \
     -e 's|\${subhurd\.ip}|'"$IP"'|g' \
     -e 's|\${subhurd\.mask}|'"$MASKARG"'|g' \
-    $BASE/subhurd.boot > "$BOOTSCRIPT" || {
-    rm -f "$BOOTSCRIPT"; exit 1
-}
-grep -q '${subhurd.' "$BOOTSCRIPT" && {
+    "$BASE/subhurd.boot" > "$BOOTSCRIPT" || exit 1
+grep -q '${subhurd\.' "$BOOTSCRIPT" && {
     echo "subhurd-boot: template variables not substituted in $BOOTSCRIPT" >&2
-    rm -f "$BOOTSCRIPT"; exit 1
+    exit 1
 }
 
-# Use the delta-enabled boot staged under $BASE/bin.
-# NOTE: the -c command line only feeds ${kernel-command-line} (for
-# /hurd/startup's own parsing); subhurd-init's argv comes from the
-# boot script line above -- see subhurd.boot.
-exec $BASE/bin/boot --boot-script "$BOOTSCRIPT" \
+# --file-root resolves the overlay root in THIS (top-level)
+# namespace and hands a send right to the bootstrap fs; the script
+# line forwards it to pid 1 as --subhurd-root-port.  The bootstrap
+# image is boot's own DEVICE (-T file); the child opens it via
+# -T device ${root-device} in the script line.  -f eth0 gives the
+# child its mux interface (eth0m/<SLOT> is created by
+# subhurd-net-setup --apply).  NOTE: the -c command line only feeds
+# ${kernel-command-line} (for /hurd/startup's own parsing);
+# subhurd-init's argv comes from the boot script line above.
+exec "$BASE/bin/boot" --file-root="$MOUNT" --boot-script "$BOOTSCRIPT" \
      -f eth0=/dev/eth0m/$SLOT \
      -c "root=pseudo-root subhurd.name=$NAME subhurd.ip=$IP" \
-     -T delta "base=$BASEDEV:file=$BASE/$NAME/root.delta" \
+     -T file "$BOOTSTRAP" \
      < /dev/console > /dev/console 2>&1

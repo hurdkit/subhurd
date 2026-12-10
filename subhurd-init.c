@@ -35,6 +35,7 @@
 #ifdef __GNU__
 #include <hurd.h>
 #include <hurd/exec.h>
+#include <hurd/fs.h>
 #include <hurd/paths.h>
 #include <hurd/fd.h>
 #include <hurd/port.h>
@@ -50,75 +51,134 @@ static void console (const char *fmt, ...);
    eth0 mapping (to the host mux port for this slot).  The base image's
    records name the host's eth0m/0 pfinet (see the call site); both
    records must name the same server pair the Debian default uses
-   (-6 binds IPv6, translator slot serves IPv4).  Uses
+   (mirrored from the base image: socket/2 carries -6 with
+   --interface, socket/26 carries -4).  Uses
    file_set_translator directly because no proc server exists yet to
    fork settrans against.  Failures are logged, not fatal: ifup will
    surface a broken record as a network failure.
 
-   The --interface value is a full path (/dev/eth0), not the bare
-   Mach device name (eth0), on purpose.  pfinet's ethernet_open()
-   takes two different paths depending on whether file_name_lookup()
-   of the interface name succeeds: a path that resolves to a file
-   opens the file as a device master and installs the BPF receive
-   filter, while a bare name that only resolves through the device
-   master (proc_getprivports) installs the legacy pushlit filter
-   instead.  Userspace device servers (eth-multiplexer, virtio-net)
-   implement net_set_filter() for BPF filters only and reject the
-   legacy filter, so the bare-name path dies at open in a subhurd.
-   The full path also keeps the device name pfinet reports back to
-   ifconfig in sync with the /etc/network/interfaces entry, so
-   ifup's addr/netmask/gateway fsys_set_options call targets the
-   existing device instead of trying to create a second one.  */
+   The --interface value is the bare Mach device name (eth0), not a
+   path, on purpose.  pfinet's ethernet_open() takes two paths
+   depending on whether file_name_lookup() of the interface name
+   succeeds: a path that resolves to a file opens the file as a
+   device master (device_open(file, "eth")), while a bare name that
+   does not resolve as a file falls back to the privileged device
+   master (proc_getprivports) and opens the device by name.  In a
+   subhurd only the second path reaches the boot -f mapping
+   (eth0 -> the host mux port for this slot): the file path lands on
+   /dev/eth0's devnode translator, whose master file is /dev/net
+   (netdde on the REAL kernel master, registered through the
+   overlay's top-level proc), bypassing the slot fabric entirely.
+   The bare name must therefore NOT resolve as a file from pfinet's
+   cwd (the socket directory when autostarted): no /eth0 symlink is
+   installed any more, and an autostarted pfinet's cwd is the socket
+   node's directory, which has no "eth0" entry.  The bare-name
+   branch installs the BPF receive filter first (patched pfinet,
+   falling back to the legacy pushlit filter only if BPF is
+   refused), because userspace device servers (eth-multiplexer)
+   implement net_set_filter() for BPF only.  The bare name also
+   keeps the device name pfinet reports to ifconfig in sync with
+   the /etc/network/interfaces entry, so ifup's fsys_set_options
+   call targets the existing device instead of creating a second
+   one.  */
+/* Set the passive translator record on NODE_PATH to ARGV (argz).
+   Shared by the socket records and the /proc record: remove any
+   inherited record first (replacing a long host record in the
+   shared xattr block can ERANGE through the overlay), then create.
+   NODE_PATH is looked up O_NOTRANS so installing a record never
+   autostarts the translator it replaces.  MODE is the lookup mode
+   (O_RDWR for the socket nodes, O_RDONLY for /proc: an RDWR lookup
+   of a directory fails EISDIR through the overlay).  Lookup
+   failures are logged and skipped by the caller-visible contract
+   here: the boot must never die over a record. */
+static void
+set_translator_record (const char *node_path, int mode,
+		       char *const *argv_words, size_t nwords)
+{
+#ifdef __GNU__
+  file_t node = file_name_lookup (node_path, mode | O_NOTRANS, 0);
+  char *argv = NULL;
+  size_t argvlen = 0, i;
+  int argz_failed = 0;
+
+  if (node == MACH_PORT_NULL)
+    {
+      console ("subhurd-init: lookup %s: %s\n", node_path,
+	       strerror (errno));
+      return;
+    }
+  (void) file_set_translator (node, FS_TRANS_SET, 0, 0, NULL, 0,
+			      MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND);
+  for (i = 0; i < nwords; i++)
+    if (argz_add (&argv, &argvlen, argv_words[i]))
+      { argz_failed = 1; break; }
+  if (argz_failed)
+    console ("subhurd-init: argz for %s: %s\n", node_path,
+	     strerror (errno));
+  else
+    {
+      error_t err =
+	file_set_translator (node, FS_TRANS_SET, 0, 0, argv, argvlen,
+			     MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND);
+      if (err)
+	console ("subhurd-init: set translator %s: %s\n", node_path,
+		 strerror (err));
+    }
+  free (argv);
+  mach_port_deallocate (mach_task_self (), node);
+#endif
+}
+
 static void
 set_socket_translators (void)
 {
 #ifdef __GNU__
-  static const struct { const char *node; const char *other; } socks[] =
+  /* The Debian default pair, mirrored from the base image's top-level
+     records (only the interface differs): socket/2 carries
+     "-6 <other> --interface=eth0", socket/26 carries "-4 <other>".
+     Either stub, autostarted, becomes the main server: it binds its
+     family active-only on the other node and serves the bootstrap
+     port.  (An earlier subhurd-init swapped the families and gave
+     both stubs --interface; that was wrong but not the networking
+     blocker -- the blocker was autostart parentage, see
+     ensure_pfinet_hook.)  The -4 stub carries no --interface, as at
+     top level. */
+  static const struct { const char *node; const char *other; const char *fam; bool iface; } socks[] =
     {
-      { "/servers/socket/2", "/servers/socket/26" },
-      { "/servers/socket/26", "/servers/socket/2" },
+      { "/servers/socket/2", "/servers/socket/26", "-6", true },
+      { "/servers/socket/26", "/servers/socket/2", "-4", false },
     };
+  /* The records stay short (Debian default shape): ifup/ifconfig
+     sets address/netmask/gateway on the running pfinet, so they do
+     not belong in the passive record.  --interface appears only on
+     the -6 stub, as at top level. */
   for (size_t i = 0; i < sizeof socks / sizeof socks[0]; i++)
     {
-      /* O_NOTRANS: get the underlying node without autostarting the
-	 host pfinet record we are about to replace.  */
-      file_t node = file_name_lookup (socks[i].node, O_RDWR | O_NOTRANS, 0);
-      if (node == MACH_PORT_NULL)
-	{
-	  console ("subhurd-init: lookup %s: %s\n", socks[i].node,
-		   strerror (errno));
-	  continue;
-	}
-      /* Remove the inherited record first: replacing a long host
-	 record in the shared xattr block can ERANGE through the delta
-	 (subhurd ext2fs), while remove-then-create fits.  The record
-	 itself stays short (Debian default shape): ifup/ifconfig sets
-	 address/netmask/gateway on the running pfinet, so they do not
-	 belong in the passive record.  */
-      (void) file_set_translator (node, FS_TRANS_SET, 0, 0, NULL, 0,
-				  MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND);
-      char *argv = NULL;
-      size_t argvlen = 0;
-      if (argz_add (&argv, &argvlen, "/hurd/pfinet")
-	  || argz_add (&argv, &argvlen, "-6")
-	  || argz_add (&argv, &argvlen, (char *) socks[i].other)
-	  || argz_add (&argv, &argvlen, "--interface=/dev/eth0"))
-	{
-	  console ("subhurd-init: argz for %s: %s\n", socks[i].node,
-		   strerror (errno));
-	}
-      else
-	{
-	  error_t err =
-	    file_set_translator (node, FS_TRANS_SET, 0, 0, argv, argvlen,
-				 MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND);
-	  if (err)
-	    console ("subhurd-init: set translator %s: %s\n", socks[i].node,
-		     strerror (err));
-	}
-      free (argv);
-      mach_port_deallocate (mach_task_self (), node);
+      char *words[] = { "/hurd/pfinet", (char *) socks[i].fam,
+			(char *) socks[i].other,
+			socks[i].iface ? "--interface=eth0" : NULL };
+      set_translator_record (socks[i].node, O_RDWR, words,
+			     socks[i].iface ? 4 : 3);
     }
+#endif
+}
+
+/* Install the passive procfs record on /proc (see the call site for
+   why: rcS's mount fork through the child exec hangs on the
+   cross-auth reauth).  The record is the same one `mount -t proc
+   none /proc -ocompatible` would write: /hurd/procfs --compatible
+   none.  Fork-free (file_set_translator, like the socket records);
+   the fs starts the translator on first lookup.  A missing /proc
+   directory is logged and skipped (rcS mounts as before). */
+static void
+install_procfs_record (void)
+{
+#ifdef __GNU__
+  /* O_RDONLY, not O_RDWR: /proc is a directory, and an RDWR lookup
+     fails EISDIR through the overlay (observed live).  The node
+     needs no write mode for file_set_translator. */
+  char *words[] = { "/hurd/procfs", "--compatible", "none" };
+  set_translator_record ("/proc", O_RDONLY, words, 3);
 #endif
 }
 
@@ -620,6 +680,62 @@ md5_hex (const char *s, char out[33])
   return 0;
 }
 
+/* Slurp PATH ("r+") whole into memory.  Returns the buffer (caller
+   frees) and its length, or NULL with a console diagnostic.  The
+   three hook editors below all need the whole file at once: the
+   marker search in particular must not miss a marker straddling a
+   read-chunk boundary, which the old chunked scan could. */
+static char *
+slurp_rw (const char *path, FILE **out_u, long *out_len)
+{
+  FILE *u = fopen (path, "r+");
+  char *contents;
+  long len;
+
+  if (! u)
+    {
+      console ("subhurd-init: open %s: %s\n", path, strerror (errno));
+      return NULL;
+    }
+  if (fseek (u, 0, SEEK_END) != 0 || (len = ftell (u)) < 0
+      || fseek (u, 0, SEEK_SET) != 0
+      || ! (contents = malloc (len + 1)))
+    {
+      console ("subhurd-init: size %s: %s\n", path, strerror (errno));
+      fclose (u);
+      return NULL;
+    }
+  if (fread (contents, 1, len, u) != (size_t) len)
+    {
+      console ("subhurd-init: read %s: %s\n", path, strerror (errno));
+      free (contents);
+      fclose (u);
+      return NULL;
+    }
+  contents[len] = '\0';
+  *out_u = u;
+  *out_len = len;
+  return contents;
+}
+
+/* Seek to OFF in U, write DATA[0..LEN), flush and fsync.  Shared by
+   the hook editors: the tail-rewrite after an insertion must reach
+   the pager-backed upper, and fclose alone does not fsync there
+   (see write_file). */
+static void
+write_at (FILE *u, long off, const char *data, size_t len,
+	  const char *what, const char *path)
+{
+  if (fseek (u, off, SEEK_SET) != 0
+      || fwrite (data, 1, len, u) != len
+      || fflush (u) != 0)
+    console ("subhurd-init: write %s hook (%s): %s\n", what, path,
+	     strerror (errno));
+  else if (fsync (fileno (u)) < 0)
+    console ("subhurd-init: fsync %s hook (%s): %s\n", what, path,
+	     strerror (errno));
+}
+
 /* Append the SSH host-key generation hook to /etc/init.d/urandom's
    delta copy (see the call site in main for why urandom, and why not
    a new rcS.d script).  Split out of main so the marker-hit path can
@@ -637,30 +753,203 @@ ensure_hostkey_hook (void)
     "if [ \"$1\" = start ] || [ -z \"$1\" ]; then\n"
     "  /usr/bin/ssh-keygen -A\n"
     "fi\n";
-  FILE *u = fopen ("/etc/init.d/urandom", "r+");
-  char scan[4096];
-  size_t got;
-  int already = 0;
+  static const char marker[] = "subhurd-init hook";
+  FILE *u;
+  char *contents;
+  long len;
 
-  if (! u)
-    {
-      console ("subhurd-init: open urandom hook: %s\n",
-	       strerror (errno));
-      return;
-    }
-  while ((got = fread (scan, 1, sizeof scan, u)) > 0)
-    if (memmem (scan, got, "subhurd-init hook", 17))
-      { already = 1; break; }
-  if (! already)
-    {
-      fseek (u, 0, SEEK_END);
-      fputs (keygen_hook, u);
-      fflush (u);
-      if (fsync (fileno (u)) < 0)
-	console ("subhurd-init: fsync urandom hook: %s\n",
-		 strerror (errno));
-    }
+  contents = slurp_rw ("/etc/init.d/urandom", &u, &len);
+  if (! contents)
+    return;
+  if (! memmem (contents, len, marker, sizeof marker - 1))
+    write_at (u, len, keygen_hook, strlen (keygen_hook),
+	      "urandom", "/etc/init.d/urandom");
+  free (contents);
   fclose (u);
+}
+
+/* Start the subhurd's pfinet from runsystem, before init/rcS.
+   Autostarting it through the overlay (the passive record on
+   /servers/socket/2) parents the new task under the overlay's
+   top-level proc server: the overlay task is unknown to the
+   child's proc server, so proc_task2proc there fails ESRCH (the
+   child's host-priv is boot's pseudo port, whose pset enumeration
+   cannot discover a task created by a top-level task), and even
+   the top-parented fallback inherits the REAL kernel device
+   master, so device_open("eth0") never reaches the boot -f slot
+   fabric.  A pfinet started by the runsystem shell -- a proper
+   child-proc citizen -- gets the child's privileged ports (the
+   pseudo master) and opens eth0 through the -f mapping.  Insert
+   the settrans just before runsystem execs init, so it is
+   guaranteed to precede rcS networking (which a depend.boot edge
+   could not promise against startpar parallelism).  settrans -a
+   waits for the startup handshake: if pfinet cannot open eth0 it
+   exits, settrans fails, and boot continues (ifup will report the
+   network failure as before).  Idempotent via the marker comment,
+   like the hostkey hook.  The insertion rewrites the small tail
+   of runsystem.gnu in the delta copy. */
+static void
+ensure_pfinet_hook (void)
+{
+  static const char anchor[] = "exec ${init} ${single} -a";
+  static const char hook[] =
+    "# subhurd-init hook: start pfinet as a child-proc citizen (see\n"
+    "# subhurd-init.c).  Must precede rcS networking.\n"
+    "/usr/bin/settrans -a /servers/socket/2 /hurd/pfinet -6 /servers/socket/26 --interface=eth0\n"
+    "# Child-citizen pflocal on /dev/log: sshd-session's fork reauth of\n"
+    "# its log socket fd must rendezvous on the child's auth; a log\n"
+    "# socket served by the top level's (autostarted) pflocal wedges\n"
+    "# the fork forever.  Started here so it is parented by the child\n"
+    "# proc server with the child's auth (see ensure_pfinet_hook).\n"
+    "/usr/bin/settrans -a /dev/log /hurd/pflocal\n"
+    "# Child-citizen null on /dev/null: every rc script redirects to\n"
+    "# /dev/null and forks with the fd held; fork reauth of a\n"
+    "# top-auth null protid would wedge on the child's auth.  Start\n"
+    "# it here (child proc/auth); settrans's own stdio is redirected\n"
+    "# to overlay regular files so null's setnullauth reauth\n"
+    "# completes through the overlay relay instead of against a\n"
+    "# top-level /dev/null protid.\n"
+    "/usr/bin/settrans -a /dev/null /hurd/null </etc/hostname >>/var/log/nullhook.log 2>&1\n"
+    "# Child-citizen random on /dev/random: autostarting it through\n"
+    "# the overlay wedges in the startup handshake (the fetch times\n"
+    "# out and every /dev/urandom open fails, so ssh-keygen -A in the\n"
+    "# urandom service finds no entropy and makes no host keys).\n"
+    "# Started here it is parented by the child proc like pfinet.\n"
+    "# /dev/urandom is a symlink to random, so one server serves both.\n"
+    "/usr/bin/settrans -a /dev/random /hurd/random --seed-file /var/lib/urandom/random-seed </etc/hostname >>/var/log/nullhook.log 2>&1\n"
+    "# Pre-run the rcS services the boot cannot do without: the rcS\n"
+    "# shell wedges in waitforjob at its first service (lost SIGCHLD\n"
+    "# wakeup under the child proc relay; SIGCHLD/SIGURG/thread-kick\n"
+    "# do not wake it, SIGINT kills the shell and skips the rest of\n"
+    "# rcS).  Doing networking + entropy + host keys here, in the\n"
+    "# runsystem shell whose sequential forks work, makes a wedged\n"
+    "# or killed rcS harmless: init still reaches runlevel 2 with\n"
+    "# eth0 configured and sshd able to load its host keys.  ifup\n"
+    "# is idempotent when rcS networking runs it again.\n"
+    "/sbin/ifdown -a >/var/log/nullhook.log 2>&1; /sbin/ifup -a >>/var/log/nullhook.log 2>&1\n"
+    "dd if=/dev/urandom of=/var/lib/urandom/random-seed bs=512 count=1 >>/var/log/nullhook.log 2>&1\n"
+    "/usr/bin/ssh-keygen -A >>/var/log/nullhook.log 2>&1\n"
+    "# sshd from here, not from rc2: the rc2 ssh service inherits\n"
+    "# init's console stdio (top-level term protids); sshd's privsep\n"
+    "# fork reauthenticates those fds against its INIT_PORT_AUTH\n"
+    "# (the child's), which never rendezvouses with the top auth the\n"
+    "# term server authenticates on, so the listener wedges pre-listen\n"
+    "# and dies with the service timeout.  With all three stdio fds\n"
+    "# redirected to overlay regular files, every reauth completes\n"
+    "# through the overlay relay.  The rc2 attempt then fails to bind\n"
+    "# and exits harmlessly.\n"
+    "setsid nohup /usr/sbin/sshd -D </etc/hostname >>/var/log/nullhook.log 2>&1 &\n"
+    "# Warm the child procfs (and its /hurd/magic fetch for\n"
+    "# /proc/self) now, while boot has slack: the first /proc/self\n"
+    "# lookup otherwise happens inside pam_loginuid at first\n"
+    "# login -- seconds after a gate child boots -- where the\n"
+    "# nested fetch races its startup handshake and PAM fails the\n"
+    "# session (observed: gate cycle logins rc254, MOTD only).\n"
+    "# Errors are inert (procfs may legitimately be wedged here;\n"
+    "# the watchdog below handles that case a few seconds later).\n"
+    "ls /proc/self >/dev/null 2>&1; cat /proc/self/cmdline >/dev/null 2>&1\n"
+    "# Procfs watchdog: the child procfs wedges in an auth rendezvous\n"
+    "# on /proc/self lookups from mountpoint/findmnt (typically the\n"
+    "# first such lookup per boot), blocking the helper and its rc\n"
+    "# script forever.  Killing procfs fails the lookup with an error\n"
+    "# the scripts tolerate, and procfs restarts on the next lookup.\n"
+    "# Only this child's procfs is visible (and killable) here.\n"
+    "# The trigger is exact argv0 match on the system mountpoint/\n"
+    "# findmnt helpers (in /usr/bin or /bin), NOT a substring search:\n"
+    "# a substring once matched this loop's own cmdline (killing\n"
+    "# procfs every cycle) and would kill procfs under a legitimate\n"
+    "# operator findmnt.  The $$ self-skip is kept as belt-and-\n"
+    "# braces: the loop is an sh whose argv0 is not a trigger, but\n"
+    "# skipping self also avoids reading our own cmdline in the scan.\n"
+    "nohup sh -c 'while :; do sleep 10; for p in /proc/[0-9]*; do "
+    "[ \"${p#/proc/}\" = \"$$\" ] && continue; "
+    "c=$(tr \"\\0\" \" \" <$p/cmdline 2>/dev/null); "
+    "case \"$c\" in \"/usr/bin/mountpoint \"*|\"/bin/mountpoint \"*|\"mountpoint \"*|\"/usr/bin/findmnt \"*|\"/bin/findmnt \"*|\"findmnt \"*) "
+    "for q in /proc/[0-9]*; do d=$(tr \"\\0\" \" \" <$q/cmdline 2>/dev/null); "
+    "case \"$d\" in \"/hurd/procfs\"*) kill -9 ${q#/proc/} 2>/dev/null;; "
+    "esac; done;; esac; done; done' >/var/log/watchdog.log 2>&1 &\n";
+  /* No poke loop: SIGINTs to scripts blocked in RPCs corrupt their
+     interruptible-RPC state (replies land on destroyed reply ports
+     and the client waits forever), which wedges more than the
+     lost-SIGCHLD wakeup it was meant to cure.  Shell waitforjob
+     wedges, when they occur, are poked by hand. */
+  static const char marker[] = "subhurd-init hook: start pfinet";
+  FILE *u;
+  char *contents, *at;
+  long len;
+  int already;
+
+  contents = slurp_rw ("/etc/hurd/runsystem.gnu", &u, &len);
+  if (! contents)
+    return;
+  already = memmem (contents, len, marker, sizeof marker - 1) != NULL;
+  at = already ? NULL : strstr (contents, anchor);
+  if (! already && ! at)
+    console ("subhurd-init: runsystem anchor not found (pfinet hook skipped)\n");
+  else if (! already)
+    {
+      long off = at - contents;
+      /* Hook, then the original tail from the anchor on.  One
+	 write_at per piece keeps the fsync in one place. */
+      write_at (u, off, hook, strlen (hook), "runsystem",
+		"/etc/hurd/runsystem.gnu");
+      write_at (u, off + (long) strlen (hook), contents + off,
+		len - off, "runsystem", "/etc/hurd/runsystem.gnu");
+    }
+  free (contents);
+  fclose (u);
+}
+
+/* Remove the /etc/init.d/ssh version probe line.  The probe
+   `( /usr/sbin/sshd -\? 2>&1 | grep -q OpenSSH ) || exit 0` wedges
+   indefinitely when run under the child's auth/proc (observed:
+   the probe process alive for minutes, sshd service never
+   starting, while the same probe exits instantly at top level
+   and in a file-view chroot under top auth/proc).  The probe only
+   guards against a missing sshd binary, which test -x already
+   covers; deleting the line (commenting it out in the delta copy)
+   lets the real daemon start.  Idempotent via marker substring. */
+static void
+ensure_ssh_probe_removed (void)
+{
+  static const char probe[] =
+    "( /usr/sbin/sshd -\\? 2>&1 | grep -q OpenSSH ) 2>/dev/null || exit 0";
+  FILE *u;
+  char *contents, *at;
+  long len;
+
+  contents = slurp_rw ("/etc/init.d/ssh", &u, &len);
+  if (! contents)
+    return;
+  at = strstr (contents, probe);
+  if (at)
+    {
+      long off = at - contents;
+      contents[off] = '#';
+      write_at (u, off, contents + off, len - off, "ssh",
+		"/etc/init.d/ssh");
+    }
+  free (contents);
+  fclose (u);
+}
+
+/* Point /bin/sh at bash in the upper.  Dash's waitforjob loses
+   SIGCHLD wakeups under the child's proc server (traced: dash
+   reaps a child via proc_wait, gets ECHILD, then sigsuspends in
+   gsync_wait for a SIGCHLD that was already delivered and never
+   comes again), wedging every rc service script at its first
+   external command until SIGINT pokes it awake.  Bash-as-sh waits
+   with a different loop that does not strand.  Init scripts are
+   POSIX sh; bash in sh mode runs them (the few dashisms in Debian
+   rc scripts are also bash-compatible).  The unlink+symlink goes
+   through the overlay, so the top level's /bin/sh is untouched. */
+static void
+ensure_bash_as_sh (void)
+{
+  if (unlink ("/bin/sh") < 0 && errno != ENOENT)
+    console ("subhurd-init: unlink /bin/sh: %s\n", strerror (errno));
+  if (symlink ("/bin/bash", "/bin/sh") < 0 && errno != EEXIST)
+    console ("subhurd-init: symlink /bin/sh: %s\n", strerror (errno));
 }
 
 static void
@@ -702,13 +991,50 @@ main (int argc, char **argv)
   int argi = 1;
 #ifdef __GNU__
   mach_port_t kern_name = MACH_PORT_NULL;
+  /* Overlay root port from `boot --file-root' via libdiskfs argv
+     forwarding (plan §7): libdiskfs inserts the right into this task
+     and passes --subhurd-root-port=<name> just like --kernel-task.
+     MACH_PORT_NULL keeps the legacy delta path (bootstrap root is
+     the effective root, no switch). */
+  mach_port_t subhurd_root_name = MACH_PORT_NULL;
+  /* Overlay control port (fsys_init target for the cross-auth relay),
+     forwarded by libdiskfs the same way; passed on to /hurd/startup
+     so it can register the child's auth handle on the overlay. */
+  mach_port_t subhurd_overlay_name = MACH_PORT_NULL;
+  /* Bootstrap exec-server port, captured before the CRDIR switch
+     (plan §9 ordering): after the switch _SERVERS_EXEC would resolve
+     through the overlay to the top level's exec server. */
+  file_t boot_execsrv = MACH_PORT_NULL;
 #endif
-  if (argc > 1 && strncmp (argv[1], "--kernel-task=", 14) == 0)
+  /* libdiskfs inserts --kernel-task and --subhurd-root-port each as
+     argv[1] (argz_insert after argv[0]), so the later insert lands
+     first: order is [subhurd-root, kernel-task, ...] when both are
+     present.  Scan the leading options in either order. */
+  while (argc > argi)
     {
+      if (strncmp (argv[argi], "--kernel-task=", 14) == 0)
+	{
 #ifdef __GNU__
-      kern_name = (mach_port_t) atoi (argv[1] + 14);
+	  kern_name = (mach_port_t) atoi (argv[argi] + 14);
 #endif
-      argi = 2;
+	  argi++;
+	}
+      else if (strncmp (argv[argi], "--subhurd-root-port=", 20) == 0)
+	{
+#ifdef __GNU__
+	  subhurd_root_name = (mach_port_t) atoi (argv[argi] + 20);
+#endif
+	  argi++;
+	}
+      else if (strncmp (argv[argi], "--subhurd-overlay-port=", 23) == 0)
+	{
+#ifdef __GNU__
+	  subhurd_overlay_name = (mach_port_t) atoi (argv[argi] + 23);
+#endif
+	  argi++;
+	}
+      else
+	break;
     }
   if (argc < argi + 2)
     {
@@ -725,6 +1051,73 @@ main (int argc, char **argv)
 
   console ("subhurd-init: name=%s ip=%s\n", name, ip);
 
+#ifdef __GNU__
+  /* Overlay switch (plan §9), before any mask write so every mask
+     resolves through the overlay and copies up into the upper.
+     Order is load-bearing:
+       1. capture the bootstrap exec-server port while CRDIR is
+          still the bootstrap root;
+       2. seal the overlay port with a NULL parent (shadow root:
+          `..` at / stays at /, libnetfs file-reparent.c:75-76);
+       3. install the sealed port as BOTH CRDIR and CWDIR (absolute
+          lookups use CRDIR, relative use CWDIR; exec_exec passes
+          non-NULL slots through untouched, flags=0).
+     The alpha fallback /hurd/init path below is unreachable when
+     this switch ran (the fresh-task handoff is the Hurd path). */
+  if (subhurd_root_name != MACH_PORT_NULL)
+    {
+      file_t raw, sealed;
+      error_t err;
+
+      boot_execsrv = file_name_lookup (_SERVERS_EXEC, 0, 0);
+      if (boot_execsrv == MACH_PORT_NULL)
+	{
+	  console ("subhurd-init: %s (bootstrap): %s\n", _SERVERS_EXEC,
+		   strerror (errno));
+	  exit (1);
+	}
+      mach_msg_type_name_t raw_type;
+      err = mach_port_extract_right (mach_task_self (), subhurd_root_name,
+				     MACH_MSG_TYPE_COPY_SEND, &raw,
+				     &raw_type);
+      if (err)
+	{
+	  /* The name may already be a usable send right (libdiskfs
+	     inserted it with COPY_SEND); fall back to using it
+	     directly, matching kern_name's handling. */
+	  raw = subhurd_root_name;
+	}
+      err = file_reparent (raw, MACH_PORT_NULL, &sealed);
+      if (err)
+	{
+	  console ("subhurd-init: seal overlay root: %s\n", strerror (err));
+	  exit (1);
+	}
+      mach_port_deallocate (mach_task_self (), raw);
+      _hurd_port_set (&_hurd_ports[INIT_PORT_CRDIR], sealed);
+      _hurd_port_set (&_hurd_ports[INIT_PORT_CWDIR], sealed);
+      /* One extra send right for the second slot; the cells took
+	 ownership of `sealed' semantics via refcounted port cells.
+	 Balance: add a ref so neither cell frees the other's port. */
+      mach_port_mod_refs (mach_task_self (), sealed,
+			  MACH_PORT_RIGHT_SEND, 1);
+      console ("subhurd-init: overlay root installed as crdir/cwdir\n");
+      /* Seal evidence: `..' from the sealed root must resolve to
+	 the root itself, never escape to the top-level parent. */
+      {
+	struct stat st_root, st_parent;
+	if (stat ("/", &st_root) == 0 && stat ("/..", &st_parent) == 0)
+	  console ("subhurd-init: seal check: / ino=%llu, /.. ino=%llu (%s)\n",
+		   (unsigned long long) st_root.st_ino,
+		   (unsigned long long) st_parent.st_ino,
+		   st_root.st_ino == st_parent.st_ino ? "same, sealed"
+						     : "DIFFERENT, ESCAPE");
+	else
+	  console ("subhurd-init: seal check stat: %s\n", strerror (errno));
+      }
+    }
+#endif
+
   /* Idempotence: this delta has been masked before, keep its identity.  */
   f = fopen (MARKER, "r");
   if (f)
@@ -739,10 +1132,13 @@ main (int argc, char **argv)
 	    {
 	      fclose (f);
 	      /* A delta masked by an older subhurd-init may lack the
-		 hostkey hook (it needs no identity reset to gain one,
-		 and ssh-keygen -A is a no-op once keys exist, so this
-		 is safe on every boot).  Ensure it, then hand off.  */
+		 hostkey and pfinet hooks (they need no identity reset
+		 to gain, and both are idempotent, so this is safe on
+		 every boot).  Ensure them, then hand off.  */
 	      ensure_hostkey_hook ();
+	      ensure_pfinet_hook ();
+	      ensure_ssh_probe_removed ();
+	      ensure_bash_as_sh ();
 	      sync ();
 	      goto start;
 	    }
@@ -764,18 +1160,17 @@ main (int argc, char **argv)
       write_file ("/etc/machine-id", buf, strlen (buf), 0644);
     }
 
-  /* The interface name is the full device path, matching the
-     --interface=/dev/eth0 record set_socket_translators() installs:
+  /* The interface name is the bare device name, matching the
+     --interface=eth0 record set_socket_translators() installs:
      pfinet reports the record's interface string verbatim, and ifup
      passes this name to ifconfig, which compares it against the
-     reported options exactly.  A bare "eth0" here would make
-     ifconfig try to create a second device (see
-     set_socket_translators).  The boot -f mapping exposes the host
-     mux port to the subhurd device master as "eth0", which the
-     /dev/eth0 devnode in the base image resolves to.  */
+     reported options exactly.  The boot -f mapping exposes the host
+     mux port to the subhurd device master as "eth0" (see
+     set_socket_translators for why the bare name must not resolve
+     as a file).  */
   snprintf (buf, sizeof buf,
-	    "auto /dev/eth0\n"
-	    "iface /dev/eth0 inet static\n"
+	    "auto eth0\n"
+	    "iface eth0 inet static\n"
 	    "\taddress %s\n"
 	    "\tnetmask 255.255.255.0\n"
 	    "\tgateway 10.0.2.2\n", ip);
@@ -821,17 +1216,26 @@ main (int argc, char **argv)
      file_set_translator needs no fork (none available yet).  */
   set_socket_translators ();
 
-  /* pfinet resolves its --interface=/dev/eth0 by file_name_lookup()
-     from its current directory, and a translator started by ifup
-     inherits the init script's cwd (typically "/").  The base image
-     has no /dev/eth0 devnode visible from there in a subhurd (the
-     device master only sees the -f mapped "eth0"), so link the
-     devnode name at the root: lookup of /dev/eth0 then still goes
-     to the devnode, and lookup of a relative "eth0" (e.g. from a
-     shell in /) reaches the same device master entry.  Idempotent:
-     a persistent delta already has the link.  */
-  if (symlink ("/dev/eth0", "/eth0") < 0 && errno != EEXIST)
-    console ("subhurd-init: symlink /eth0: %s\n", strerror (errno));
+  /* Pre-install the /proc procfs passive record: rcS's `mount -t proc
+     none /proc -ocompatible` forks /hurd/procfs through the child
+     exec server, and that fork+exec reauthenticates through the
+     overlay against the child's auth (the cross-auth rendezvous
+     never completes -- see the overlay plan's pending cross-auth
+     fix), wedging rcS before networking.  With the passive record
+     already on the underlying /proc node, rcS's mount lookup finds
+     /proc/stat present and skips the mount entirely.  The record
+     copies up into the upper like the socket records; the translator
+     itself (/hurd/procfs --compatible none) is started by the fs on
+     first lookup, still fork-free.  A missing /proc dir (ENOENT) is
+     fine: rcS then mounts as before. */
+  install_procfs_record ();
+
+  /* Remove any stale /eth0 link from older subhurd-inits: a bare
+     "eth0" interface lookup must NOT resolve as a file (see
+     set_socket_translators), or pfinet takes the devnode file path
+     and bypasses the boot -f mapping.  Missing is fine. */
+  if (unlink ("/eth0") < 0 && errno != ENOENT)
+    console ("subhurd-init: unlink /eth0: %s\n", strerror (errno));
 
   mkdir ("/root/.ssh", 0700);
   /* No copy here: authorized_keys is read through the delta overlay,
@@ -847,6 +1251,11 @@ main (int argc, char **argv)
 	     strerror (errno));
 
   mkdir ("/run/sshd", 0755);
+  /* Pre-create /run/dbus in the upper: through the overlay, a socket
+     bind in a lower-only directory (top's /run/dbus) collides with
+     the top level's dbus socket (EADDRINUSE, observed in child rc2);
+     an upper directory makes the child's bind private. */
+  mkdir ("/run/dbus", 0755);
 
   /* ssh-keygen -A keeps existing keys, so the mirror's are removed
      first; otherwise every subhurd would share the top level's host
@@ -872,6 +1281,9 @@ main (int argc, char **argv)
      of a persistent delta.  */
   rm_ssh_host_keys ();
   ensure_hostkey_hook ();
+  ensure_pfinet_hook ();
+  ensure_ssh_probe_removed ();
+  ensure_bash_as_sh ();
 
   /* Operator-supplied extra masks run last, after the built-in list
      (a mask here may therefore undo nothing built-in by accident:
@@ -937,11 +1349,19 @@ main (int argc, char **argv)
     char tail[128];
     size_t argvlen = 0, envlen = 0;
 
-    execsrv = file_name_lookup (_SERVERS_EXEC, 0, 0);
+    /* Overlay path: use the bootstrap exec server captured before
+       the CRDIR switch (plan §9).  A fresh lookup now would resolve
+       through the overlay to the top level's exec server.  Legacy
+       delta path (no --subhurd-root-port): look it up as before.  */
+    execsrv = boot_execsrv;
     if (execsrv == MACH_PORT_NULL)
       {
-	console ("subhurd-init: %s: %s\n", _SERVERS_EXEC, strerror (errno));
-	exit (1);
+	execsrv = file_name_lookup (_SERVERS_EXEC, 0, 0);
+	if (execsrv == MACH_PORT_NULL)
+	  {
+	    console ("subhurd-init: %s: %s\n", _SERVERS_EXEC, strerror (errno));
+	    exit (1);
+	  }
       }
     inif = file_name_lookup (_HURD_STARTUP, O_READ, 0);
     if (inif == MACH_PORT_NULL)
@@ -984,10 +1404,36 @@ main (int argc, char **argv)
     /* The same arguments the bootstrap gives the init program: the
        program name and the multiboot command line (boot-start.c
        appends diskfs_boot_command_line, which subhurd.boot set to
-       "root=pseudo-root subhurd.name=NAME subhurd.ip=IP").  */
+       "root=pseudo-root subhurd.name=NAME subhurd.ip=IP").  The
+       overlay control port rides along as --subhurd-overlay-port=
+       (inserted into the new task under a free name first): startup
+       registers its auth handle on it for the cross-auth relay. */
     char ktail[64];
     if (new_kern_name != MACH_PORT_NULL)
       snprintf (ktail, sizeof ktail, "--kernel-task=%u", new_kern_name);
+    char otail[64];
+    mach_port_t ovl_port = MACH_PORT_NULL;
+    if (subhurd_overlay_name != MACH_PORT_NULL)
+      {
+	mach_port_t ovl_name = MACH_PORT_NULL;
+	do
+	  {
+	    ovl_name += 1;
+	    err = mach_port_insert_right (newt, ovl_name,
+					  subhurd_overlay_name,
+					  MACH_MSG_TYPE_COPY_SEND);
+	  }
+	while (err == KERN_NAME_EXISTS);
+	if (!err)
+	  {
+	    ovl_port = ovl_name;
+	    snprintf (otail, sizeof otail,
+		      "--subhurd-overlay-port=%u", ovl_name);
+	  }
+	else
+	  console ("subhurd-init: insert overlay port: %s (relay off)\n",
+		   strerror (err));
+      }
     snprintf (tail, sizeof tail,
 	      "root=pseudo-root subhurd.name=%s subhurd.ip=%s", name, ip);
     if (argz_add (&argv, &argvlen, _HURD_STARTUP)
@@ -995,6 +1441,8 @@ main (int argc, char **argv)
 	|| argz_add (&argv, &argvlen, "-v")
 	|| (new_kern_name != MACH_PORT_NULL
 	    && argz_add (&argv, &argvlen, ktail))
+	|| (ovl_port != MACH_PORT_NULL
+	    && argz_add (&argv, &argvlen, otail))
 	|| argz_add_sep (&argv, &argvlen, tail, ' '))
       {
 	console ("subhurd-init: argz: %s\n", strerror (errno));
