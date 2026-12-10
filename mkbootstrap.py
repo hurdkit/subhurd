@@ -101,7 +101,7 @@ def main():
 
     # The hurdkit build bakes the host prefix into LIBEXECDIR strings;
     # the guest's /usr/libexec is the real location.  Shorter zero-
-    # padded replacement (proven in the Phase 1 prototype).
+    # padded replacement (same-length rewrite keeps offsets valid).
     data = bytearray(open(st, "rb").read())
     for old, new in ((b"/home/chz/opt/x86_64-gnu/libexec/console-run", b"/usr/libexec/console-run"),
                      (b"/home/chz/opt/x86_64-gnu/libexec/runsystem", b"/usr/libexec/runsystem")):
@@ -118,6 +118,7 @@ def main():
     # Static subhurd-init (the bootstrap root has no shared libraries).
     init_static = os.path.join(tmpdir, "subhurd-init.static")
     run([cc, "-O2", "-g", "-Wall", "-Wextra", "-D_GNU_SOURCE", "-D_FILE_OFFSET_BITS=64",
+         "-I", os.path.join(subhurd, "build", "gen"),
          "-static", "-o", init_static,
          os.path.join(subhurd, "subhurd-init.c"),
          "-Wl,--start-group", "-lhurduser", "-lmachuser", "-lpthread", "-Wl,--end-group"])

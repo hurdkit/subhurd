@@ -1,5 +1,15 @@
 build/
-subhurd-gate
-tcpsplice
-subhurd-init
-tests/test-init
+# Local operator scratch (expect scripts, transfer helpers, chunk dirs):
+# never part of the tree, kept out so `git status` stays signal.
+*.exp
+__pycache__/
+tmp/
+con.py
+xfer.py
+# Generated MIG stubs and loose binaries from ad-hoc builds:
+machServer.c
+machUser.c
+mach_portServer.c
+mach_portUser.c
+subhurd-add.vm
+tcpsplice_hurd

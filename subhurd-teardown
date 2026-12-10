@@ -1,7 +1,7 @@
 #!/bin/bash
 # subhurd-teardown NAME [--keep-upper]: stop a subhurd's processes
 # and overlay mount, in the one load-bearing order every caller
-# needs (plan §10):
+# needs:
 #
 #   splice pidfile TERM/KILL -> boot pidfile TERM/KILL -> sleep ->
 #   settrans -g MOUNT -> overlay pidfile TERM/KILL ->
@@ -38,6 +38,9 @@ case "${2:-}" in
   *) echo "usage: subhurd-teardown NAME [--keep-upper]" >&2; exit 2 ;;
 esac
 [ -n "$NAME" ] || { echo "usage: subhurd-teardown NAME [--keep-upper]" >&2; exit 2; }
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-teardown: bad NAME: $NAME" >&2; exit 2 ;;
+esac
 DIR=$BASE/$NAME
 MOUNT=$MNT_ROOT/$NAME
 

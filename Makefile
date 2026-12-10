@@ -1,5 +1,5 @@
 # subhurd: many ephemeral and persistent GNU/Hurd subhurds on one
-# Debian/Hurd VM (stuff/design/ is the design; read it first).
+# Debian/Hurd VM.
 #
 # Built with the x86_64-gnu cross prefix that hurdkit's toolchain stage
 # leaves in ~/opt/x86_64-gnu; the binaries run on the top-level Hurd
@@ -7,17 +7,17 @@
 # (override with HURDKIT_DIR=/path); HURD derives from it and points
 # at its 3p/hurd tree, which is only ever read: the specialized boot
 # builds out of tree (see patches/README); the live path is the
-# top-level overlay root, plan §10).
+# top-level overlay root).
 #
 # `make` builds and checks.  Nothing here runs on this host: running a
-# subhurd needs the VM (the Phase 1/5 gates in the overlay plan).
+# subhurd needs the VM (see `make smoke`).
 # The patched ext2fs (patch 0001 libdiskfs) and startup (patch 0002)
 # are NOT built here: they come from the hurdkit servers build tree,
 # rebuilt by the `bootstrap` target (mkbootstrap.py), which also packs
 # the bootstrap ext2 image (static subhurd-init + empty /servers/exec).
 # Deploy ext2fs.static.patched to the guest's /hurd/ext2fs.static and
 # startup.static.patched to /hurd/startup (or into a fresh upper) as
-# loose artifacts, the same way overlayfs itself is deployed (plan §6).
+# loose artifacts, the same way overlayfs itself is deployed.
 # The delta store is retired and removed (no delta-seed, no -T
 # delta, no root.delta, no patch 0001, no delta/ sources): the
 # overlay upper is the only per-subhurd writable state.
@@ -44,8 +44,11 @@ HFLAGS = -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
 STOREINC = -I$(HURD)/libstore
 LIBDIR = $(PREFIX)/lib
 TOOLS = tcpsplice subhurd-gate subhurd-init subhurd-overlay-mount
+TOOL_BINS = $(addprefix build/,$(TOOLS))
 SCRIPTS = subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
 	  subhurd-net-setup subhurd-teardown
+GEN_HDR = build/gen/run_hook.h
+TEST_BINS = build/tests/test-init build/tests/test-init-helpers build/tests/test-gate
 
 # Bootstrap ext2 image (static subhurd-init + empty /servers/exec),
 # built by mkbootstrap.py from the hurdkit servers build tree.  It is
@@ -53,26 +56,32 @@ SCRIPTS = subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
 # -T device.  Regenerate after any subhurd-init or patch 0001/0002 change.
 BOOTSTRAP_IMG ?= build/subhurd-bootstrap.img
 
-all: $(TOOLS) boot $(BOOTSTRAP_IMG)
+all: $(TOOL_BINS) boot $(BOOTSTRAP_IMG)
 
-tcpsplice subhurd-gate: %: %.c
+build/%: %.c | build
 	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $<
+
+build/subhurd-overlay-mount: subhurd-overlay-mount.c | build
+	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lfshelp -lhurduser -lmachuser
 
 # subhurd-init talks to the exec server and the kernel directly
 # (exec_exec/task_create for the fresh-task /hurd/startup start), so it
 # links the Hurd user libraries; the host test build (test-init) is
 # unaffected and compiles the same source without them.
-subhurd-init: subhurd-init.c
-	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lhurduser -lmachuser
+# Runsystem hook embedded by subhurd-init: regenerate the C header
+# whenever the shell source changes (xxd is host tooling; the guest
+# only ever sees the compiled string).  `sh -n` lints the shell at
+# build time so a quoting slip fails the host build, not a boot.
+$(GEN_HDR): hooks/runsystem.sh gen_run_hook.py | build/gen
+	sh -n hooks/runsystem.sh
+	python3 gen_run_hook.py hooks/runsystem.sh $@
 
-# subhurd-overlay-mount: top-level overlayfs launcher.  It seals the
-# upper store, starts /hurd/overlayfs on the mount point with fshelp,
-# and records the mount in $BASE/<NAME>/pids/overlay.  It needs
-# libfshelp for fshelp_start_translator_long.
-subhurd-overlay-mount: subhurd-overlay-mount.c
-	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lfshelp -lhurduser -lmachuser
+build/subhurd-init: subhurd-init.c $(GEN_HDR) | build
+	$(CC) $(CFLAGS) $(HFLAGS) -I build/gen -o $@ subhurd-init.c -lhurduser -lmachuser
 
-$(BOOTSTRAP_IMG): mkbootstrap.py subhurd-init.c patches/0001-boot-file-root-libdiskfs.patch patches/0002-startup-overlay-auth.patch
+# (subhurd-overlay-mount rule is above with the other tools.)
+
+$(BOOTSTRAP_IMG): mkbootstrap.py subhurd-init.c hooks/runsystem.sh patches/0001-boot-file-root-libdiskfs.patch patches/0002-startup-overlay-auth.patch $(GEN_HDR)
 	@mkdir -p build
 	python3 mkbootstrap.py "$(HURDKIT_DIR)" "$(CURDIR)" $@
 
@@ -110,12 +119,14 @@ $(BOOT_STAMP): $(HURD)/configure.ac patches/0001-boot-file-root-libdiskfs.patch
 	  ../libihash/libihash.a -lpthread -lhurduser -lmachuser
 	touch $@
 
-check: all tests/test-init
-	./tests/test-init
+check: all $(TEST_BINS)
+	./build/tests/test-init
+	./build/tests/test-init-helpers
+	./build/tests/test-gate
 	@for s in $(SCRIPTS); do sh -n $$s || exit 1; done
 	@sh -n subhurd.boot || exit 1
 	@echo "sh -n: OK"
-	@file $(TOOLS) $(BOOT) | sed 's/, BuildID.*//'
+	@file $(TOOL_BINS) $(BOOT) | sed 's/, BuildID.*//'
 	@echo "Hurd ELF only; the run gates (tests, boot, ssh) need the VM"
 
 # Full-stack smoke test on a throwaway hurdkit-4 VM overlay: deploy
@@ -138,12 +149,12 @@ ifndef DESTDIR
 endif
 	install -d $(DESTDIR)/var/lib/subhurds/bin $(DESTDIR)/var/lib/subhurds/.slots \
 	  $(DESTDIR)/var/lib/subhurds/mnt $(DESTDIR)/hurd
-	install -m 0755 $(TOOLS) $(SCRIPTS) $(DESTDIR)/var/lib/subhurds/bin/
+	install -m 0755 $(TOOL_BINS) $(SCRIPTS) $(DESTDIR)/var/lib/subhurds/bin/
 	install -m 0755 $(BOOT) $(DESTDIR)/var/lib/subhurds/bin/boot
 	install -m 0644 subhurd.boot $(DESTDIR)/var/lib/subhurds/subhurd.boot
-	install -m 0755 subhurd-init $(DESTDIR)/hurd/subhurd-init
+	install -m 0755 build/subhurd-init $(DESTDIR)/hurd/subhurd-init
 	install -m 0644 $(BOOTSTRAP_IMG) $(DESTDIR)/var/lib/subhurds/bootstrap.img
-	# Patched servers are loose artifacts only (plan §6): deploy
+	# Patched servers are loose artifacts only: deploy
 	# build/ext2fs.static.patched -> /hurd/ext2fs.static and
 	# build/startup.static.patched -> /hurd/startup (or into a fresh
 	# upper) separately; the deb/install tree never overwrites them.
@@ -160,20 +171,29 @@ deb: all
 	rm -rf build/deb
 	install -d build/deb/DEBIAN build/deb/var/lib/subhurds/bin \
 	  build/deb/var/lib/subhurds/.slots build/deb/var/lib/subhurds/mnt build/deb/hurd
-	printf 'Package: subhurd-tools\nVersion: $(DEB_VERSION)\nArchitecture: $(DEB_ARCH)\nMaintainer: subhurd\nDepends: libc6, coreutils, e2fsprogs\nDescription: ephemeral and persistent GNU/Hurd subhurds on one VM\n Tools for running many subhurds on one top-level Hurd: the overlay\n root launcher, pid 1 wrapper, ssh gatekeeper, tcp splice helper\n and management scripts (stuff/design/).  The overlayfs translator\n itself is deployed separately as a loose artifact (plan §6).\n' > build/deb/DEBIAN/control
-	install -m 0755 $(TOOLS) $(SCRIPTS) build/deb/var/lib/subhurds/bin/
+	printf 'Package: subhurd-tools\nVersion: $(DEB_VERSION)\nArchitecture: $(DEB_ARCH)\nMaintainer: subhurd\nDepends: libc6, coreutils, e2fsprogs\nDescription: ephemeral and persistent GNU/Hurd subhurds on one VM\n Tools for running many subhurds on one top-level Hurd: the overlay\n root launcher, pid 1 wrapper, ssh gatekeeper, tcp splice helper\n and management scripts.  The overlayfs translator\n itself is deployed separately as a loose artifact.\n' > build/deb/DEBIAN/control
+	install -m 0755 $(TOOL_BINS) $(SCRIPTS) build/deb/var/lib/subhurds/bin/
 	install -m 0755 $(BOOT) build/deb/var/lib/subhurds/bin/boot
 	install -m 0644 subhurd.boot build/deb/var/lib/subhurds/subhurd.boot
-	install -m 0755 subhurd-init build/deb/hurd/subhurd-init
+	install -m 0755 build/subhurd-init build/deb/hurd/subhurd-init
 	install -m 0644 $(BOOTSTRAP_IMG) build/deb/var/lib/subhurds/bootstrap.img
 	dpkg-deb --build --root-owner-group build/deb $(DEB)
 	@echo "=== gate: deb ==="
 	dpkg-deb --info $(DEB) | sed -n '1,8p'
 
-tests/test-init: subhurd-init.c tests/test-init.c
-	$(HOSTCC) $(CFLAGS) $(HFLAGS) -o $@ tests/test-init.c
+build/tests/test-init: subhurd-init.c tests/test-init.c $(GEN_HDR) | build/tests
+	$(HOSTCC) $(CFLAGS) $(HFLAGS) -I build/gen -o $@ tests/test-init.c
+
+build/tests/test-init-helpers: subhurd-init.c tests/test-init-helpers.c $(GEN_HDR) | build/tests
+	$(HOSTCC) $(CFLAGS) $(HFLAGS) -I build/gen -o $@ tests/test-init-helpers.c
+
+build/tests/test-gate: subhurd-gate.c tests/test-gate.c | build/tests
+	$(HOSTCC) $(CFLAGS) $(HFLAGS) -o $@ tests/test-gate.c
+
+build build/gen build/tests:
+	mkdir -p $@
 
 clean:
-	rm -rf build $(TOOLS) tests/test-init
+	rm -rf build
 
 .PHONY: all check smoke install deb clean bootstrap

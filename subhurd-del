@@ -1,6 +1,6 @@
 #!/bin/bash
-# subhurd-del NAME: stop and delete a subhurd (05-scripts.md, overlay
-# plan §10).  Teardown order is load-bearing: kill the boot (child
+# subhurd-del NAME: stop and delete a subhurd.
+# Teardown order is load-bearing: kill the boot (child
 # tasks) FIRST, then goaway the overlay mount (child holds of the
 # overlay root would block fsys_goaway with EBUSY), kill the overlay
 # pid as backstop, then delete the per-subhurd directory, the slot,
@@ -11,6 +11,10 @@ BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
 NAME=${1:-}
 [ -n "$NAME" ] || { echo "usage: subhurd-del NAME" >&2; exit 2; }
+# NAME becomes rm -rf paths under $BASE/$STORE: refuse traversal.
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-del: bad NAME: $NAME" >&2; exit 2 ;;
+esac
 DIR=$BASE/$NAME
 
 [ -d "$DIR" ] || { echo "subhurd-del: no such subhurd $NAME" >&2; exit 1; }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # subhurd-boot NAME SLOT IP [--mask-file=PATH]: run `boot` for one
-# subhurd (05-scripts.md, overlay plan §10).
+# subhurd.
 #
 # The child's root is the top-level overlayfs translator mounted at
 # $SUBHURD_OVERLAY_MNT/<NAME> (default /var/lib/subhurds/mnt/<NAME>)
@@ -47,9 +47,20 @@ OVERLAY=${SUBHURD_OVERLAYFS:-/hurd/overlayfs}
 
 [ -n "$NAME" ] && [ -n "$SLOT" ] && [ -n "$IP" ] || {
     echo "usage: subhurd-boot NAME SLOT IP [--mask-file=PATH]" >&2; exit 2; }
+# NAME/IP/SLOT are sed-substituted into the pid-1 argv token: refuse
+# anything that could split the token or corrupt the sed program.
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-boot: bad NAME: $NAME" >&2; exit 2 ;;
+esac
+case "$SLOT" in
+  ''|*[!0-9]*) echo "subhurd-boot: bad SLOT: $SLOT" >&2; exit 2 ;;
+esac
+case "$IP" in
+  ''|*[!0-9.]*) echo "subhurd-boot: bad IP: $IP" >&2; exit 2 ;;
+esac
 
 # The overlay translator must exist: fail loudly at mount time, not
-# with a child booted on a dead root (plan §6).  The launcher checks
+# with a child booted on a dead root.  The launcher checks
 # this too; checking here gives the operator one clear message.
 [ -x "$OVERLAY" ] || {
     echo "subhurd-boot: overlayfs translator not found at $OVERLAY (set SUBHURD_OVERLAYFS, or deploy overlayfs.static there)" >&2

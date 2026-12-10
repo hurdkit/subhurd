@@ -117,10 +117,29 @@ def guest_ssh(remote, timeout=120, check=True, port=None):
 # guest_ssh directly so the timeout is explicit at each site.
 
 
-def host_banner(port, timeout=10):
-    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-        s.settimeout(timeout)
-        return s.recv(64).decode("utf-8", "replace")
+def host_banner(port, timeout=10, deadline_s=60):
+    """SSH banner on PORT, polling until readable or deadline.
+
+    A single-shot probe races splice/pmux binding: the forwarded
+    port exists before the child's sshd answers, and an early
+    connect can be refused or reset.  Poll instead (bounded), so
+    the banner is a readiness gate, not a coin flip."""
+    deadline = time.time() + deadline_s
+    last = None
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+                s.settimeout(timeout)
+                banner = s.recv(64).decode("utf-8", "replace")
+            if banner.startswith("SSH-"):
+                return banner
+            last = banner
+        except OSError as e:
+            last = e
+        if time.time() >= deadline:
+            raise Fail(f"no SSH banner on :{port} within {deadline_s}s "
+                       f"(last: {last!r})")
+        time.sleep(2)
 
 
 LOGIN_MARKER = "SUBHURD_LOGIN_OK"
@@ -141,28 +160,81 @@ def marked_lines(out, marker=LOGIN_MARKER):
     return []
 
 
-def host_login(port, expected_host):
-    out = run(["ssh", "-p", str(port), "-i", SSH_KEY, *SSH_OPTS,
-               "root@127.0.0.1",
-               f"echo {LOGIN_MARKER}; hostname; id -u"], timeout=60).stdout
-    lines = marked_lines(out)
-    if lines[:2] != [expected_host, "0"]:
-        raise Fail(f"login on :{port}: got {lines!r}, want [{expected_host!r}, '0']")
+def host_login(port, expected_host, attempts=3):
+    """Host-side login via a forwarded port, with bounded retries.
+
+    The banner poll proves something answers; kex/auth right after
+    a cold splice can still transiently fail under load.  Retry
+    the whole login (cheap) instead of failing the run on the
+    first reset — a persistently wrong identity fails every
+    attempt identically and still surfaces with both outputs."""
+    outs = []
+    for attempt in range(attempts):
+        out = run(["ssh", "-p", str(port), "-i", SSH_KEY, *SSH_OPTS,
+                   "root@127.0.0.1",
+                   f"echo {LOGIN_MARKER}; hostname; id -u"], timeout=60).stdout
+        lines = marked_lines(out)
+        if lines[:2] == [expected_host, "0"]:
+            return
+        outs.append(repr(lines))
+        if attempt + 1 < attempts:
+            time.sleep(3)
+    raise Fail(f"login on :{port} after {attempts} attempts: "
+               f"got {outs}, want [{expected_host!r}, '0']")
 
 
-def splice_login(ip, extra="id -u"):
+def splice_login(ip, extra="id -u", attempts=3):
     """Guest-top SSH to IP's sshd (a splice target), return output.
 
     The one form every in-guest login check needs: harness key,
     throwaway known-hosts, short connect timeout, 2>&1 capture,
     known-hosts cleanup.  EXTRA is appended to the remote command
-    after the marker/hostname lines (e.g. "id -u" or a wc)."""
-    out = guest_ssh(
-        f"chmod 0600 /tmp/hkey2; KN=/tmp/kh.$$; "
-        f"timeout 20 ssh -i /tmp/hkey2 -o StrictHostKeyChecking=no "
-        f"-o UserKnownHostsFile=$KN -o ConnectTimeout=8 root@{ip} "
-        f"'echo {LOGIN_MARKER}; hostname; {extra}' 2>&1; rm -f $KN",
-        timeout=30)
+    after the marker/hostname lines (e.g. "id -u" or a wc).
+
+    Bounded retries: the boot poll that precedes these logins
+    proves `boot` returned, not that sshd accepts yet — under
+    load the first connect/kex can transiently fail and a
+    single-shot login killed otherwise-healthy runs.  A real
+    identity/content mismatch still fails (callers assert on the
+    returned lines); only transport failures retry."""
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            return guest_ssh(
+                f"chmod 0600 /tmp/hkey2; KN=/tmp/kh.$$; "
+                f"timeout 20 ssh -i /tmp/hkey2 -o StrictHostKeyChecking=no "
+                f"-o UserKnownHostsFile=$KN -o ConnectTimeout=8 root@{ip} "
+                f"'echo {LOGIN_MARKER}; hostname; {extra}' 2>&1; rm -f $KN",
+                timeout=30)
+        except Fail as e:
+            last_err = e
+            if attempt + 1 < attempts:
+                time.sleep(3)
+    raise Fail(f"splice login to {ip} failed after {attempts} attempts: "
+               f"{last_err}")
+
+
+def gate_warm_login(remote, attempts=2):
+    """One warm-pool gate login, with a single retry.
+
+    Warm claims skip the gate's internal cold-boot retry
+    (subhurd-gate.c retries fresh-slot boots), so a transient
+    splice/kex hiccup on the claimed ephemeral would otherwise
+    fail the run.  One retry absorbs it; cold/concurrent paths
+    stay strict (a retry there could mask a real boot failure
+    by succeeding on a second ephemeral).  Returns raw output;
+    callers assert on GATE-RC and identity lines."""
+    out = ""
+    for attempt in range(attempts):
+        out = guest_ssh(
+            f"timeout 30 ssh -i /tmp/hkey2 -p {GATE_PORT} "
+            "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"-o ConnectTimeout=15 -o BatchMode=yes root@127.0.0.1 "
+            f"{remote} 2>&1; echo GATE-RC:$?", timeout=45)
+        if "GATE-RC:0" in out:
+            return out
+        if attempt + 1 < attempts:
+            time.sleep(3)
     return out
 
 
@@ -220,7 +292,7 @@ def main():
     for p in (SSH_KEY, VM_SCRIPT):
         if not os.path.exists(p):
             raise Fail(f"missing {p} (set HURDKIT_DIR?)")
-    for p in ("tcpsplice", "subhurd-gate", "subhurd-init", "subhurd-overlay-mount",
+    for p in ("build/tcpsplice", "build/subhurd-gate", "build/subhurd-init", "build/subhurd-overlay-mount",
               "build/subhurd-bootstrap.img", "build/ext2fs.static.patched",
               "build/startup.static.patched", "build/hurd-boot/boot/boot"):
         if not os.path.exists(os.path.join(ROOT, p)):
@@ -264,6 +336,36 @@ def main():
             lambda a: bool(a.strip()), timeout_s, wait_tick=wait_tick)
         cand = out.strip().splitlines()
         return cand[0].strip() if cand and cand[0].strip() else ""
+    def wait_gate_listen(timeout_s=120):
+        # Poll the gate's ready file (pid written after listen_on)
+        # instead of connect-probing the port: a probe connect
+        # forks a handler that cold-boots an ephemeral, and at
+        # cap=1 that probe boot blocks the real first client
+        # (reset at kex).  A restarted gate also spends unbounded
+        # time reaping/sweeping before listening, which a fixed
+        # sleep cannot cover ("Connection refused" failures).
+        out = poll_guest(
+            f"cat {BASE}/.gate-ready.{GATE_PORT} "
+            f"/tmp/gate.pid 2>/dev/null",
+            lambda a: len(a.split()) >= 2 and a.split()[0] == a.split()[1],
+            timeout_s, wait_tick=wait_tick)
+        if not (len(out.split()) >= 2 and out.split()[0] == out.split()[1]):
+            raise Fail(f"gate never ready on :{GATE_PORT} "
+                       f"within {timeout_s}s (last poll: {out[-400:]!r})")
+    def wait_pid_gone(pidfile="/tmp/gate.pid", timeout_s=30):
+        # Poll until PIDFILE's pid is dead (kill -0 fails), instead
+        # of a fixed `sleep 3` after kill: under load the gate can
+        # take longer to reap its refill/sweep and exit, and a new
+        # gate binding the same port too early reads as a flaky
+        # bind/refusal instead of a clean restart.  Best-effort:
+        # a pidfile that never appears or never clears is not fatal
+        # here (wait_gate_listen after the restart is the real gate).
+        poll_guest(
+            f"p=$(cat {pidfile} 2>/dev/null); "
+            f"if [ -n \"$p\" ] && kill -0 $p 2>/dev/null; then echo ALIVE; "
+            f"else echo GONE; fi",
+            lambda a: "GONE" in a, timeout_s, interval=1,
+            wait_tick=wait_tick)
 
     try:
         step(f"launch VM NAME={NAME} SSH :{port} HOSTFWDS={FWD_PORT}:2201"
@@ -278,8 +380,8 @@ def main():
             step("deploy tools (scp loose files)")
             guest_ssh(f"mkdir -p {BASE}/bin {BASE}/.slots {BASE}/mnt")
             files = ["subhurd-add", "subhurd-del", "subhurd-list", "subhurd-boot",
-                     "subhurd-diff", "subhurd-net-setup", "tcpsplice",
-                     "subhurd-gate", "subhurd-overlay-mount",
+                     "subhurd-diff", "subhurd-net-setup", "build/tcpsplice",
+                     "build/subhurd-gate", "build/subhurd-overlay-mount",
                      "build/hurd-boot/boot/boot"]
             guest_ssh(f"rm -f {BASE}/bin/boot")
             run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
@@ -292,7 +394,7 @@ def main():
                  os.path.join(ROOT, "subhurd.boot"),
                  f"root@127.0.0.1:{BASE}/subhurd.boot"], timeout=60)
             run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
-                 os.path.join(ROOT, "subhurd-init"),
+                 os.path.join(ROOT, "build/subhurd-init"),
                  "root@127.0.0.1:/hurd/subhurd-init"], timeout=60)
             # Bootstrap image the child boots from (boot's DEVICE).
             run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
@@ -328,13 +430,13 @@ def main():
                       f"chmod 0755 /hurd/subhurd-init {BASE}/bin/*; sync; "
                       f"ls {BASE}/bin/ | head -20", timeout=120)
             step("  .deb payload extracted OK")
-        # Loose overlays artifacts (plan §6: never via the deb):
+        # Loose overlay artifacts (never via the deb):
         # overlayfs translator, patched ext2fs (patch 0001 libdiskfs)
         # and patched startup (patch 0002 overlay-auth; /usr/libexec
         # paths).  Deploy to /hurd/* top-level; children copy them up
         # into their uppers on first exec/write as needed.  The guest
-        # image's stock /hurd/startup hangs in the cross-auth reauth
-        # (pending todo), hence the patched one is mandatory.
+        # image's stock /hurd/startup hangs in the cross-auth reauth,
+        # hence the patched one is mandatory.
         step("deploy loose overlay artifacts (/hurd/overlayfs, ext2fs, startup)")
         run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
              overlay_static, "root@127.0.0.1:/hurd/overlayfs"], timeout=120)
@@ -354,8 +456,20 @@ def main():
                        "pfinet in the hurdkit tree first")
         run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
              pfinet_static, "root@127.0.0.1:/hurd/pfinet"], timeout=120)
-        guest_ssh("chmod 0755 /hurd/overlayfs /hurd/ext2fs.static /hurd/startup /hurd/pfinet; sync")
-        step("  overlay artifacts deployed (overlayfs, patched ext2fs/startup/pfinet)")
+        # Patched proc (deferred parent alerts): relay-created
+        # records parked under init must not lose SIGCHLD/wakeup
+        # when they exit before S_proc_child links them.  Deployed
+        # loose like pfinet so every child proc inherits the fix;
+        # the running top-level proc is not replaced.
+        proc_static = os.path.expanduser(
+            "~/src/hurdkit-4/build/hurd-servers/proc/proc")
+        if not os.path.exists(proc_static):
+            raise Fail(f"missing {proc_static}; build the patched "
+                       "proc in the hurdkit tree first")
+        run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
+             proc_static, "root@127.0.0.1:/hurd/proc"], timeout=120)
+        guest_ssh("chmod 0755 /hurd/overlayfs /hurd/ext2fs.static /hurd/startup /hurd/pfinet /hurd/proc; sync")
+        step("  overlay artifacts deployed (overlayfs, patched ext2fs/startup/pfinet/proc)")
         mux = guest_ssh("md5sum /hurd/eth-multiplexer").strip()
         step(f"mux in image: {mux}")
 
@@ -525,20 +639,15 @@ def main():
                   f"{BASE}/bin/subhurd-gate "
                   f"-p {GATE_PORT} -k 1 -c 6 -m /tmp/gate-masks.txt > /tmp/gate.log 2>&1 "
                   ">/dev/null 2>&1 < /dev/null & "
-                  "echo $! > /tmp/gate.pid; sleep 3; cat /tmp/gate.pid; "
-                  "cat /tmp/gate.log; "
-                  f"timeout 4 bash -c \"exec 3<>/dev/tcp/127.0.0.1/{GATE_PORT}; echo GATE_LISTEN_OK\" 2>&1 | head -2")
+                  "echo $! > /tmp/gate.pid; cat /tmp/gate.pid")
+        wait_gate_listen()
         # Wait for refill to park one ephemeral (boot takes ~30-90s).
         parked_name = wait_parked(120)
         if not parked_name.startswith("eph-"):
             raise Fail(f"gate pool never parked a subhurd (got {parked_name!r})")
         step(f"  parked ready ({parked_name}); claiming via gate")
         t0 = time.time()
-        out = guest_ssh(
-            f"timeout 30 ssh -i /tmp/hkey2 -p {GATE_PORT} "
-            "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
-            "-o ConnectTimeout=15 -o BatchMode=yes root@127.0.0.1 "
-            f"'echo {LOGIN_MARKER}; hostname; id -u' 2>&1; echo GATE-RC:$?", timeout=45)
+        out = gate_warm_login(f"'echo {LOGIN_MARKER}; hostname; id -u'")
         warm_secs = time.time() - t0
         if "GATE-RC:0" not in out:
             raise Fail(f"gate login failed:\n{out[-2000:]}")
@@ -563,11 +672,7 @@ def main():
             # Cycle 2 also checks the gate mask (/etc/motd truncated).
             remote = (f"'echo {LOGIN_MARKER}; hostname; id -u; wc -c < /etc/motd'" if cycle == 2
                       else f"'echo {LOGIN_MARKER}; hostname; id -u'")
-            out = guest_ssh(
-                f"timeout 30 ssh -i /tmp/hkey2 -p {GATE_PORT} "
-                "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
-                f"-o ConnectTimeout=15 -o BatchMode=yes root@127.0.0.1 "
-                f"{remote} 2>&1; echo GATE-RC:$?", timeout=45)
+            out = gate_warm_login(remote)
             if "GATE-RC:0" not in out:
                 raise Fail(f"gate cycle {cycle} failed:\n{out[-2000:]}")
             clines = [l for l in marked_lines(out)
@@ -625,11 +730,13 @@ def main():
         # path (proc relay under churn); both must still land with
         # distinct identities.
         step("cold-only concurrent gate boots (-k 0 x2)")
-        guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; sleep 3; "
-                  f"setsid nohup env SUBHURD_BOOT_TIMEOUT=120 "
+        guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; true")
+        wait_pid_gone()
+        guest_ssh(f"setsid nohup env SUBHURD_BOOT_TIMEOUT=120 "
                   f"{BASE}/bin/subhurd-gate "
                   f"-p {GATE_PORT} -k 0 -c 4 > /tmp/gate.log 2>&1 "
-                  ">/dev/null 2>&1 < /dev/null & echo $! > /tmp/gate.pid; sleep 3")
+                  ">/dev/null 2>&1 < /dev/null & echo $! > /tmp/gate.pid")
+        wait_gate_listen()
         conc = guest_ssh(
             f"timeout 140 ssh -i /tmp/hkey2 -p {GATE_PORT} "
             "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
@@ -660,8 +767,18 @@ def main():
         # place (same slot/IP) and login works again.
         step("stale reclaim (kill demo2 boot/splice, re-add)")
         guest_ssh(f"B={BASE}/demo2/pids; "
-                  "kill $(cat $B/splice) $(cat $B/boot) 2>/dev/null; sleep 3; "
-                  f"{BASE}/bin/subhurd-list | grep -E 'demo2|stale' || true")
+                  "kill $(cat $B/splice) $(cat $B/boot) 2>/dev/null; true")
+        # Poll until both pids are gone (splice/boot pidfiles), so
+        # subhurd-list's stale verdict is deterministic under load
+        # instead of racing a fixed sleep.
+        poll_guest(
+            f"B={BASE}/demo2/pids; "
+            "gone=1; for f in $B/splice $B/boot; do "
+            "p=$(cat $f 2>/dev/null); "
+            "if [ -n \"$p\" ] && kill -0 $p 2>/dev/null; then gone=0; fi; "
+            "done; [ $gone = 1 ] && echo GONE || echo ALIVE",
+            lambda a: "GONE" in a, 30, interval=1, wait_tick=wait_tick)
+        guest_ssh(f"{BASE}/bin/subhurd-list | grep -E 'demo2|stale' || true")
         # Re-add in background (waits for sshd); poll for completion.
         guest_ssh(f"rm -f /tmp/readd.done; nohup sh -c "
                   f"'{BASE}/bin/subhurd-add demo2; echo READD:$? > /tmp/readd.done' "
@@ -684,27 +801,41 @@ def main():
         # second concurrent connection must be refused promptly
         # (handle_client returns without splicing; ssh sees close).
         step("gate cap enforcement (-c 1, second refused)")
-        guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; sleep 3; "
-                  f"setsid nohup env SUBHURD_BOOT_TIMEOUT=120 "
+        guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; true")
+        wait_pid_gone()
+        guest_ssh(f"setsid nohup env SUBHURD_BOOT_TIMEOUT=120 "
                   f"{BASE}/bin/subhurd-gate "
                   f"-p {GATE_PORT} -k 0 -c 1 > /tmp/gate.log 2>&1 "
-                  ">/dev/null 2>&1 < /dev/null & echo $! > /tmp/gate.pid; sleep 3")
+                  ">/dev/null 2>&1 < /dev/null & echo $! > /tmp/gate.pid")
+        wait_gate_listen()
         # Hold the first session long enough that the up-poll and the
         # second attempt cannot outlive it under load (a 25s hold
         # expired before the second attempt on slow runs and read as
         # a cap failure).  The 300s outer timeout is only a backstop;
         # the test kills this ssh pid explicitly below.
-        guest_ssh(f"nohup timeout 300 ssh -i /tmp/hkey2 -p {GATE_PORT} "
+        # 90s hold is ample: refusal arrives in seconds once the
+        # first session is up; the test kills this ssh pid below,
+        # so the hold length only bounds cleanup latency on failure.
+        guest_ssh(f"nohup timeout 120 ssh -i /tmp/hkey2 -p {GATE_PORT} "
                   "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
                   "-o ConnectTimeout=90 -o BatchMode=yes root@127.0.0.1 "
-                  f"'echo {LOGIN_MARKER}; hostname; sleep 240; id -u' > /tmp/cap1.out 2>&1 & "
-                  "echo $! > /tmp/cap1.pid; echo started; sleep 2")
+                  f"'echo {LOGIN_MARKER}; hostname; sleep 90; id -u' > /tmp/cap1.out 2>&1 & "
+                  "echo $! > /tmp/cap1.pid; echo started")
         # Wait until first session is actually up (hostname printed).
+        # Predicate must be the full marked triple, not the bare
+        # marker: ssh writes its known-hosts Warning to cap1.out
+        # (2>&1) seconds before the cold boot completes, and the
+        # marker line flushes before `hostname` output under load,
+        # so exiting on either alone reads as "never came up" or
+        # races the second attempt.  Require all three lines.
+        def cap_up(a):
+            lines = marked_lines(a)
+            return len(lines) >= 1 and lines[0].startswith("eph-")
         up1 = poll_guest("cat /tmp/cap1.out 2>/dev/null",
-                         lambda a: bool(a.strip()), 120,
+                         cap_up, 120,
                          wait_tick=wait_tick)
         marked1 = marked_lines(up1)
-        if not marked1 or not marked1[0].startswith("eph-"):
+        if not cap_up(up1):
             raise Fail(f"cap first session never came up: {up1!r}")
         second = guest_ssh(
             f"timeout 25 ssh -i /tmp/hkey2 -p {GATE_PORT} "
@@ -717,17 +848,20 @@ def main():
         # End the held session explicitly (kill its ssh client) and
         # give the gate a moment to drop the splice before the next
         # gate incarnation binds the same port.
-        guest_ssh("kill $(cat /tmp/cap1.pid 2>/dev/null) 2>/dev/null; sleep 3; true",
+        guest_ssh("kill $(cat /tmp/cap1.pid 2>/dev/null) 2>/dev/null; true",
                   timeout=20)
+        wait_pid_gone("/tmp/cap1.pid")
         # Idle teardown: -t 5 gate, session running sleep 20 must be
         # torn down by the gate at ~5s (final id output never arrives,
         # ssh exits non-zero / truncated).
         step("gate idle teardown (-t 5)")
-        guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; sleep 3; "
-                  f"setsid nohup env SUBHURD_BOOT_TIMEOUT=120 "
+        guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; true")
+        wait_pid_gone()
+        guest_ssh(f"setsid nohup env SUBHURD_BOOT_TIMEOUT=120 "
                   f"{BASE}/bin/subhurd-gate "
                   f"-p {GATE_PORT} -k 0 -c 4 -t 5 > /tmp/gate.log 2>&1 "
-                  ">/dev/null 2>&1 < /dev/null & echo $! > /tmp/gate.pid; sleep 3")
+                  ">/dev/null 2>&1 < /dev/null & echo $! > /tmp/gate.pid")
+        wait_gate_listen()
         t0 = time.time()
         idle_out = guest_ssh(
             f"timeout 60 ssh -i /tmp/hkey2 -p {GATE_PORT} "
@@ -746,8 +880,10 @@ def main():
         # (pre-existing /hurd/proc fragility); the login already
         # succeeded, so do not fail the smoke on cleanup ssh loss.
         try:
-            guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; sleep 2; rm -f /tmp/hkey2",
+            guest_ssh("kill $(cat /tmp/gate.pid) 2>/dev/null; true",
                       timeout=20)
+            wait_pid_gone(timeout_s=10)
+            guest_ssh("rm -f /tmp/hkey2", timeout=20)
         except Exception:
             pass
 

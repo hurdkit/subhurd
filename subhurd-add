@@ -1,7 +1,7 @@
 #!/bin/bash
 # subhurd-add NAME [--ip IP] [--port PORT] [--mask-file FILE]:
-# create and start a persistent subhurd (05-scripts.md, overlay plan
-# §10).  Idempotent: an existing running NAME reports its port; an
+# create and start a persistent subhurd.
+# Idempotent: an existing running NAME reports its port; an
 # existing stopped NAME is started, not recreated.
 #
 # --mask-file FILE: extra first-boot masks for subhurd-init (one
@@ -43,7 +43,7 @@ case "$MASK_FILE" in
     exit 2 ;;
 esac
 case "$NAME" in
-  ''|*[!a-z0-9-]*|-*|*-) echo "subhurd-add: bad NAME: $NAME" >&2; exit 2 ;;
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-add: bad NAME: $NAME" >&2; exit 2 ;;
 esac
 
 DIR=$BASE/$NAME
@@ -115,6 +115,22 @@ else
   [ "$SLOT" ] || { echo "subhurd-add: no free slots (1..$MAXSLOTS exhausted); remove unused subhurds with subhurd-del or stale slot dirs under $BASE/.slots" >&2; exit 1; }
   IP=${IP:-10.0.2.$((SLOT + 10))}
   PORT=${PORT:-$((2200 + SLOT))}
+  # Claim the NAME atomically BEFORE writing config/pidfiles: a
+  # concurrent add of the same NAME must lose here, not overwrite
+  # our config and collide on splice/boot pidfiles (leaking the
+  # loser's slot with no owner).  mkdir is the lock; the DIR is
+  # the record, and subhurd-list/del already key off its presence.
+  # On contention, release our slot and point at the winner.
+  if ! mkdir "$DIR" 2>/dev/null; then
+    echo "subhurd-add: $NAME already exists (concurrent add?); slot $SLOT released" >&2
+    rmdir "$BASE/.slots/$SLOT" 2>/dev/null || true
+    # Winner may still be mid-create (no config yet): report its
+    # port if visible, else just say it exists.
+    if [ -f "$DIR/config" ]; then
+      echo "$NAME already running: ssh -p $(awk '/^port /{print $2}' "$DIR/config") localhost" >&2
+    fi
+    exit 1
+  fi
   mkdir -p "$DIR/pids"
   printf 'name %s\nslot %s\nip %s\nmux eth0m/%s\nport %s\nmode persistent\ncreated %s\n' \
     "$NAME" "$SLOT" "$IP" "$SLOT" "$PORT" "$(date +%s)" > "$DIR/config"

@@ -1,4 +1,4 @@
-/* tcpsplice: pipe one TCP stream to another (stuff/design/04, 05).
+/* tcpsplice: pipe one TCP stream to another.
 
    Listen mode (persistent subhurds):  tcpsplice -l IP:PORT IP:PORT
    Accepts on the first address and, per connection, connects to the

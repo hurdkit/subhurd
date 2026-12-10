@@ -1,6 +1,5 @@
 /* subhurd-overlay-mount NAME: start the per-subhurd overlayfs
    translator in the top level and print its mount-point path.
-   (stuff/design/top_level_overlayfs_plan.md §6.)
 
    The launcher, run from the top level by subhurd-add/subhurd-boot:
 
@@ -14,7 +13,7 @@
       /var/lib/subhurds/mnt/<NAME>) via fshelp_start_translator_long,
       with the sealed store root as the translator's CWDIR so
       --upperdir-under=upper/<NAME> / --workdir-under=work/<NAME>
-      resolve under the seal (plan §6 shape 1: no task-handle
+      resolve under the seal (no task-handle
       plumbing; the seal is the confinement).  The start is blocking:
       fshelp waits for fsys_startup, which overlayfs sends only after
       its layer opens, so a mount failure surfaces here synchronously.
@@ -29,7 +28,7 @@
    supported caller.
 
    Mask seeding: a fresh upper/<NAME> gets whiteout records (passive
-   chrdev 0:0, plan §6) at var/lib/subhurds/upper-store and
+   chrdev 0:0) at var/lib/subhurds/upper-store and
    var/lib/subhurds/mnt -- wait, the upper is the *merged* view's
    top layer, so the whiteout for the store hides the store path
    component `upper-store' below var/lib/subhurds in the lower.
@@ -69,8 +68,8 @@
 #define DEF_BASE    "/var/lib/subhurds"
 
 /* Passive record making a node stat as chrdev 0:0 (whiteout):
-   the first string is _HURD_CHRDEV, args "0", "0" (plan §6,
-   overlayfs make_whiteout). */
+   the first string is _HURD_CHRDEV, args "0", "0" (overlayfs
+   make_whiteout). */
 static const char whiteout_record[] = _HURD_CHRDEV "\0" "0\0" "0";
 
 static const char *
@@ -289,7 +288,7 @@ main (int argc, char **argv)
     error (1, ENOMEM, "strdup");
 
   /* Overlayfs must exist: fail loudly at mount time, not with a
-     child booted on a dead root (plan §6). */
+     child booted on a dead root. */
   struct stat ost;
   if (stat (overlay, &ost))
     error (1, errno, "%s (set SUBHURD_OVERLAYFS or deploy overlayfs.static there)",
@@ -303,7 +302,7 @@ main (int argc, char **argv)
     error (1, err, "create mount root %s", mnt_root);
 
   /* Seal the store root in the parent before opening anything under
-     it (plan §6): `..' from the sealed root stays at the root, so
+     it: `..' from the sealed root stays at the root, so
      overlayfs's ancestry walk stops there and no overlap fires. */
   store_root = file_name_lookup (store_path, 0, 0);
   if (store_root == MACH_PORT_NULL)
@@ -353,7 +352,7 @@ main (int argc, char **argv)
   if (fresh_upper)
     {
       /* Mask the store path and the mnt sibling in the merged view
-	 (plan §6): the upper mirrors the merged tree, so seed at the
+	 : the upper mirrors the merged tree, so seed at the
 	 merged paths.  The store default is
 	 /var/lib/subhurds/upper-store; strip the leading slash(es) and
 	 seed that relative path (and mnt's).  Custom stores outside /
@@ -370,6 +369,13 @@ main (int argc, char **argv)
       err = seed_whiteout (upper_dir, rel_mnt);
       if (err)
 	error (1, err, "seed mnt whiteout %s", rel_mnt);
+      /* Hide top-level home directories: the merged view would
+	 otherwise expose every top-level user's home read-only
+	 through the lower.  The child recreates /home if it wants
+	 one (its own homes then live in its upper). */
+      err = seed_whiteout (upper_dir, "home");
+      if (err)
+	error (1, err, "seed home whiteout");
     }
 
   /* Mount point directory must exist (settrans target). */
@@ -495,12 +501,12 @@ main (int argc, char **argv)
      teardown is fsys_goaway / settrans -g by the caller).  The start
      helper does not hand back the task, so try the proc route via
      the control port's owner if available -- otherwise pid 0 and
-     teardown relies on settrans -g (plan §6). */
+     teardown relies on settrans -g. */
   pid_t opid = 0;
   (void) opid;
 
   /* Detach: the overlay must survive this launcher and the
-     subhurd-boot process that exec'd us (plan §6 lifecycle).  The
+     subhurd-boot process that exec'd us.  The
      translator is a separate task started by fshelp; it is not our
      child in the wait sense once we exit, but Hurd tasks started
      this way are kept by the proc server, not by us.  Just exit,

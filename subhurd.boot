@@ -1,6 +1,6 @@
 #!/bin/sh
-# subhurd.boot: custom boot script for subhurds (05-scripts.md, overlay
-# plan §10).
+# subhurd.boot: custom boot script for subhurds (overlay
+# subhurd root).
 #
 # The child's root is the top-level overlayfs mounted at
 # $SUBHURD_OVERLAY_MNT/<NAME> (default /var/lib/subhurds/mnt/<NAME>),

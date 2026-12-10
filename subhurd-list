@@ -1,6 +1,6 @@
 #!/bin/bash
-# subhurd-list: directory listing plus config cats (05-scripts.md,
-# overlay plan §10).  There is no registry: the directories are the
+# subhurd-list: directory listing plus config cats.
+# There is no registry: the directories are the
 # record.  A row is stale when its pids/splice (or pids/boot) is dead.
 # Stale slots are safe: the next subhurd-add reclaims them
 # automatically (restart the stale subhurd with `subhurd-add NAME`,

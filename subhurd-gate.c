@@ -1,8 +1,8 @@
-/* subhurd-gate: ephemeral subhurd ssh gatekeeper (stuff/design/04).
+/* subhurd-gate: ephemeral subhurd ssh gatekeeper.
 
-   Listens on 127.0.0.1:3333 by default; each connection gets a fresh,
+   Listens on 127.0.0.1:2222 by default; each connection gets a fresh,
    masked subhurd over an overlay root (the top-level overlayfs mount
-   started by subhurd-boot, plan §10), destroyed on disconnect.  An
+   started by subhurd-boot), destroyed on disconnect.  An
    optional -m/SUBHURD_MASK_FILE list adds operator-chosen paths to
    truncate in every ephemeral subhurd on first boot (see
    subhurd-init.c's apply_extra_masks).  Keeps K
@@ -33,7 +33,12 @@
 #include <sys/wait.h>
 #include <dirent.h>
 
-#define DEF_PORT	3333
+/* Default listen port.  Deliberately not 3333 (a common other-tenant
+   default on this host) and not in the 2201+ slot-forward range
+   (host HOSTFWDS talk to guest 2201+ directly).  2222 is the
+   conventional alternate-SSH port and is unused by smoke, which
+   passes -p 3399 inside the guest. */
+#define DEF_PORT	2222
 #define DEF_ADDR	"127.0.0.1"
 #define DEF_CAP		8
 #define DEF_IDLE	(2 * 3600)
@@ -98,17 +103,23 @@ read_line (const char *path, char *buf, size_t len)
   return buf[0] ? 0 : -1;
 }
 
+/* Read KEY's value from NAME's config into VAL (VALSZ bytes).
+   The value width is derived from VALSZ so a long token in a
+   corrupt/planted config truncates instead of overflowing the
+   caller's buffer (the old fixed %255s smashed ipbuf[64]).
+   Returns 0 on hit, -1 on miss/unreadable. */
 static int
-config_get (const char *name, const char *key, char *val)
+config_get (const char *name, const char *key, char *val, size_t valsz)
 {
-  char path[512], line[512], k[64];
+  char path[512], line[512], k[64], fmt[16];
   FILE *f;
   snprintf (path, sizeof path, "%s/%s/config", base_dir, name);
   f = fopen (path, "r");
   if (! f)
     return -1;
+  snprintf (fmt, sizeof fmt, "%%63s %%%zus", valsz - 1);
   while (fgets (line, sizeof line, f))
-    if (sscanf (line, "%63s %255s", k, val) == 2 && ! strcmp (k, key))
+    if (sscanf (line, fmt, k, val) == 2 && ! strcmp (k, key))
       {
 	fclose (f);
 	return 0;
@@ -147,7 +158,11 @@ rm_rf (const char *path)
     syslog (LOG_WARNING, "rm -rf %s: %d", path, rc);
 }
 
-/* Nonblocking connect probe with a short timeout: is sshd up yet?  */
+/* Nonblocking connect+banner probe: is sshd up *and answering*?
+   A bare connect succeeds against a half-started sshd whose
+   listener is bound but whose session children die instantly
+   (observed: gate splices, client gets a kex reset).  Require
+   the SSH banner line before declaring the child ready. */
 static int
 tcp_probe (const char *ip, int port, int timeout_ms)
 {
@@ -182,8 +197,29 @@ tcp_probe (const char *ip, int port, int timeout_ms)
       close (fd);
       return -1;
     }
-  close (fd);
-  return 0;
+  /* Connected: require the SSH banner within the same budget. */
+  {
+    char buf[16];
+    int n = 0;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    while (n < (int) sizeof buf - 1)
+      {
+	struct pollfd q = { fd, POLLIN, 0 };
+	int got;
+	if (poll (&q, 1, timeout_ms) <= 0)
+	  { close (fd); return -1; }
+	got = recv (fd, buf + n, sizeof buf - 1 - n, 0);
+	if (got <= 0)
+	  { close (fd); return -1; }
+	n += got;
+	buf[n] = '\0';
+	if (strstr (buf, "SSH-") != NULL)
+	  { close (fd); return 0; }
+      }
+    close (fd);
+    return -1;
+  }
 }
 
 /* Ephemeral subhurd naming and addressing, shared by the parked-pool
@@ -268,6 +304,16 @@ boot_eph (const char *name, int slot, const char *ip, int parked,
     }
 
   snprintf (slotstr, sizeof slotstr, "%d", slot);
+  /* Reserve the boot pidfile with OUR pid before fork: concurrent
+     handlers count_running() must see this in-flight boot (the
+     file holds a live pid: ours) or two handlers can both pass
+     cap=<n> before either child's pidfile lands and over-admit.
+     Overwritten with the child pid immediately after fork; a
+     failed boot's teardown kills the child explicitly, and the
+     placeholder pid (the handler) is never killed by count
+     logic, only existence-checked. */
+  snprintf (path, sizeof path, "%s/pids/boot", dir);
+  write_line (path, "%d\n", (int) getpid ());
   pid = fork ();
   if (pid < 0)
     return -1;
@@ -332,7 +378,7 @@ boot_eph (const char *name, int slot, const char *ip, int parked,
   return 0;
 }
 
-/* Overlay store/mount roots (plan §10): upper/<NAME> and work/<NAME>
+/* Overlay store/mount roots: upper/<NAME> and work/<NAME>
    live under the sealed store; the mount point is
    $SUBHURD_OVERLAY_MNT/<NAME>.  Resolved once in main (env
    SUBHURD_UPPER_STORE / SUBHURD_OVERLAY_MNT, defaulting under
@@ -446,21 +492,49 @@ claim_parked (char *name, size_t namelen, char *ip, size_t iplen,
       snprintf (busy, sizeof busy, "%s/%s/pids/busy", base_dir, e->d_name);
       if (access (parked, F_OK) != 0 || rename (parked, busy) != 0)
 	continue;
-      if (config_get (e->d_name, "slot", val) != 0
-	  || config_get (e->d_name, "ip", ipbuf) != 0)
+      if (config_get (e->d_name, "slot", val, sizeof val) != 0
+	  || config_get (e->d_name, "ip", ipbuf, sizeof ipbuf) != 0)
 	{
-	  /* Malformed record: put it back and let the next claim see it.  */
-	  rename (busy, parked);
+	  /* Malformed record: tear it down.  Returning it to parked
+	     (the old behavior) left count_parked reporting the pool
+	     full with an unclaimable entry, so refill never ran and
+	     every later claim spun on the same broken record.  The
+	     boot pid is unreadable here only if the pidfile exists;
+	     teardown with pid 0 still removes dir/slot/upper, and
+	     the shared teardown argv-reaps any live straggler. */
+	  pid_t deadpid = 0;
+	  char deadpath[600];
+	  snprintf (deadpath, sizeof deadpath, "%s/%s/pids/boot",
+		    base_dir, e->d_name);
+	  if (read_line (deadpath, val, sizeof val) == 0)
+	    deadpid = atoi (val);
+	  syslog (LOG_WARNING, "subhurd-gate: tearing down malformed "
+		  "parked %s (bad/missing config)", e->d_name);
+	  teardown (e->d_name, 0, deadpid, 0);
 	  continue;
 	}
       sl = atoi (val);
       snprintf (bootpath, sizeof bootpath, "%s/%s/pids/boot", base_dir,
 		e->d_name);
       if (read_line (bootpath, val, sizeof val) != 0)
-	continue;
+	{
+	  /* Claimed (parked->busy) but no boot pidfile: the record is
+	     unusable and must not strand in busy holding its slot.
+	     Tear down (pid 0: argv reap in shared teardown catches
+	     any live boot child). */
+	  syslog (LOG_WARNING, "subhurd-gate: tearing down claimed %s "
+		  "(no boot pidfile)", e->d_name);
+	  teardown (e->d_name, sl, 0, 0);
+	  continue;
+	}
       pid = atoi (val);
       if (pid <= 1)
-	continue;
+	{
+	  syslog (LOG_WARNING, "subhurd-gate: tearing down claimed %s "
+		  "(bad boot pid %d)", e->d_name, pid);
+	  teardown (e->d_name, sl, 0, 0);
+	  continue;
+	}
       if (tcp_probe (ipbuf, 22, 2000) != 0)
 	{
 	  /* Parked but sshd never answered: tear it down, claim next.  */
@@ -491,9 +565,20 @@ count_running (void)
     {
       if (strncmp (e->d_name, "eph-", 4) != 0)
 	continue;
+      /* Count only *live* boots (the subhurd-list stale rule):
+	 a leftover eph dir whose boot already exited -- e.g. the
+	 previous gate's sessions sweep() is still tearing down --
+	 must not consume cap.  Counting dirs made a fresh cap=1
+	 gate refuse its first client deterministically whenever
+	 any prior ephemeral dir remained. */
+      char val[64];
       snprintf (path, sizeof path, "%s/%s/pids/boot", base_dir, e->d_name);
-      if (access (path, F_OK) == 0)
-	n++;
+      if (read_line (path, val, sizeof val) == 0)
+	{
+	  int pid = atoi (val);
+	  if (pid > 1 && kill (pid, 0) == 0)
+	    n++;
+	}
     }
   closedir (d);
   return n;
@@ -557,9 +642,53 @@ refill (int k, int cap)
 /* Orphans of a crashed gatekeeper: kill every eph boot, goaway its
    overlay mount and remove upper/work, remove every eph directory,
    release slots nothing claims.  Persistent subhurds
-   (no eph- prefix) are untouched.  */
+   (no eph- prefix) are untouched.  Runs before this gate's own
+   refill fork; a previous gate's refill child must be dead first:
+   it survives its parent's death, keeps parking ephemerals and
+   holding the slot pool at cap, and its parked boots then answer
+   (or hang) cold clients of the new gate.  The refill pid is
+   recorded at fork time in a dotfile under base_dir (not a
+   subhurd dir, so listing/slot logic never sees it).
+   START_TIME (0 = sweep everything) bounds the ephemeral pass:
+   main listens first, then sweeps, so ephemerals created after
+   this gate started belong to live handlers and are skipped. */
+/* Kill a previous gate's refill child (recorded pidfile) and wait
+   for it to die.  Split from sweep() so main can reap before
+   listening -- a live orphan holding the inherited listen socket
+   makes our bind fail EADDRINUSE -- while the slow ephemeral
+   teardown runs after listen. */
 static void
-sweep (void)
+reap_old_refill (void)
+{
+  char refillpid_path[600];
+  char refill_val[64];
+  snprintf (refillpid_path, sizeof refillpid_path, "%s/.gate-refill.pid",
+	    base_dir);
+  if (read_line (refillpid_path, refill_val, sizeof refill_val) == 0)
+    {
+      int rpid = atoi (refill_val);
+      /* TERM, grace, KILL, grace: a refill blocked inside a boot
+	 (boot_eph waitpid / ssh probe) may not act on SIGTERM
+	 promptly, and it must be *dead* before we bind. */
+      int i;
+      if (rpid > 1)
+	{
+	  kill (rpid, SIGTERM);
+	  for (i = 0; i < 40 && kill (rpid, 0) == 0; i++)
+	    usleep (100000);
+	  if (kill (rpid, 0) == 0)
+	    {
+	      kill (rpid, SIGKILL);
+	      for (i = 0; i < 40 && kill (rpid, 0) == 0; i++)
+		usleep (100000);
+	    }
+	}
+      unlink (refillpid_path);
+    }
+}
+
+static void
+sweep (time_t start_time)
 {
   DIR *d = opendir (base_dir);
   struct dirent *e;
@@ -577,7 +706,7 @@ sweep (void)
 	 so the release pass below never frees a live persistent slot
 	 (which would let a later boot reuse its IP/mux port while the
 	 original still runs).  */
-      if (config_get (e->d_name, "slot", val) == 0)
+      if (config_get (e->d_name, "slot", val, sizeof val) == 0)
 	{
 	  int sl = atoi (val);
 	  if (sl >= FIRST_SLOT && sl <= MAX_SLOTS)
@@ -585,6 +714,15 @@ sweep (void)
 	}
       if (strncmp (e->d_name, "eph-", 4) != 0)
 	continue;
+      if (start_time)
+	{
+	  /* Skip ephemerals created after this gate started: they
+	     belong to live handlers (main listens before sweeping). */
+	  struct stat st;
+	  snprintf (path, sizeof path, "%s/%s", base_dir, e->d_name);
+	  if (stat (path, &st) == 0 && st.st_mtime >= start_time)
+	    continue;
+	}
       snprintf (path, sizeof path, "%s/%s/pids/boot", base_dir, e->d_name);
       if (read_line (path, val, sizeof val) == 0)
 	{
@@ -603,7 +741,13 @@ sweep (void)
   for (i = FIRST_SLOT; i <= max_slots; i++)
     if (! slots[i])
       {
+	/* A handler may have claimed this slot after the record
+	   pass (main listens before sweeping): its marker dir is
+	   younger than start_time.  Never free a live claim. */
+	struct stat st;
 	snprintf (path, sizeof path, "%s/.slots/%d", base_dir, i);
+	if (start_time && stat (path, &st) == 0 && st.st_mtime >= start_time)
+	  continue;
 	rmdir (path);
       }
 }
@@ -629,13 +773,31 @@ handle_client (int clientfd, int idle_timeout, int cap)
 	    }
 	  return;
 	}
+      /* Cold boot, with one retry on a fresh slot: a fresh child
+	 intermittently dies right after its sshd answers the probe
+	 (observed: clean serial boot, splice reset at kex).  The
+	 client cannot retry mid-splice, so absorb one failure here
+	 instead of handing it a reset. */
+      int attempt;
       eph_name (name, sizeof name);
       slot_ip (slot, ip, sizeof ip);
-      if (boot_eph (name, slot, ip, 0, clientfd, &boot_pid) != 0)
+      for (attempt = 0; attempt < 2; attempt++)
 	{
+	  if (boot_eph (name, slot, ip, 0, clientfd, &boot_pid) == 0)
+	    break;
 	  teardown (name, slot, boot_pid, 0);
-	  return;
+	  if (attempt == 0)
+	    {
+	      slot = claim_slot ();
+	      if (slot < 0)
+		return;
+	      eph_name (name, sizeof name);
+	      slot_ip (slot, ip, sizeof ip);
+	      boot_pid = 0;
+	    }
 	}
+      if (attempt == 2)
+	return;
     }
 
   syslog (LOG_INFO, "subhurd %s up for client", name);
@@ -823,12 +985,61 @@ main (int argc, char **argv)
     snprintf (slots, sizeof slots, "%s/.slots", base_dir);
     mkdir_p (slots);
   }
-  sweep ();
+  /* Startup order (each step's failure mode observed live):
+     1. reap_old_refill(): a surviving orphan refill holds the
+        inherited listen socket (successor bind fails EADDRINUSE,
+        clients land in a queue nobody accepts) and keeps parking
+        ephemerals.  Must die before we bind.
+     2. listen: clients get a handler promptly; the ephemeral
+        sweep below is slow (per-eph teardown) and must not delay
+        the bind (clients saw only "Connection refused").
+     3. sweep(start_time): tear down pre-start ephemerals only;
+        handlers may already be cold-booting new ones. */
+  {
+    time_t start_time = time (0);
+    reap_old_refill ();
+    lfd = listen_on (addr, port);
+    if (lfd < 0)
+      {
+	syslog (LOG_ERR, "cannot listen on %s:%d: %s", addr, port,
+		strerror (errno));
+	return 1;
+      }
+    syslog (LOG_INFO, "listening on %s:%d, cap %d, pool %d", addr, port, cap,
+	    pool);
+    /* Ready file for supervisors/tests: poll this instead of
+       connect-probing the listen port -- a probe connect forces
+       a handler fork that cold-boots an ephemeral (and at cap=1
+       blocks the real first client behind it).  Content is our
+       pid; a successor unlinks it in reap_old_refill's stead at
+       its own startup via the pid check a poller performs. */
+    {
+      char ready_path[600];
+      snprintf (ready_path, sizeof ready_path, "%s/.gate-ready.%d",
+		base_dir, port);
+      write_line (ready_path, "%d\n", (int) getpid ());
+    }
+    sweep (start_time);
+  }
+
   if (pool > 0)
     {
       pid_t pid = fork ();
       if (pid == 0)
-	refill (pool, cap);
+	{
+	  close (lfd);	/* refill never accepts; don't hold the socket */
+	  refill (pool, cap);
+	}
+      else if (pid > 0)
+	{
+	  /* Record for the next gate's sweep (see there): if this
+	     gate is killed, the refill child orphans and keeps
+	     parking ephemerals unless the successor reaps it. */
+	  char refillpid_path[600];
+	  snprintf (refillpid_path, sizeof refillpid_path,
+		    "%s/.gate-refill.pid", base_dir);
+	  write_line (refillpid_path, "%d\n", (int) pid);
+	}
     }
 
   /* Per-client handlers are forked children of the accept loop;
@@ -838,16 +1049,6 @@ main (int argc, char **argv)
      handle_client() does waitpid its own splice/boot children, so
      each handler child restores SIG_DFL before calling it.  */
   signal (SIGCHLD, SIG_IGN);
-
-  lfd = listen_on (addr, port);
-  if (lfd < 0)
-    {
-      syslog (LOG_ERR, "cannot listen on %s:%d: %s", addr, port,
-	      strerror (errno));
-      return 1;
-    }
-  syslog (LOG_INFO, "listening on %s:%d, cap %d, pool %d", addr, port, cap,
-	  pool);
 
   for (;;)
     {

@@ -95,7 +95,7 @@ ssh -p 9000 <user>@192.168.2.100
 
 Each incoming connection is served by a fresh ephemeral subhurd and torn down
 when the session ends or times out. Omit `-a`/`-p` to use the default
-`127.0.0.1:3333`. See [Ephemeral gateway](#ephemeral-gateway).
+`127.0.0.1:2222`. See [Ephemeral gateway](#ephemeral-gateway).
 
 ## Configuration environment variables
 
@@ -233,7 +233,7 @@ flowchart TB
   then execs `/hurd/startup`; later boots of the same upper reuse its
   state.
 - `subhurd-gate.c` - ephemeral SSH gatekeeper that serves each incoming SSH
-  connection with a fresh subhurd (default listen address `127.0.0.1:3333`).
+  connection with a fresh subhurd (default listen address `127.0.0.1:2222`).
 - `tcpsplice.c` - TCP splice helper for persistent forwarding (listen mode) and
   gatekeeper connections (stdio mode).
 - `subhurd-add`, `subhurd-del`, `subhurd-list`, `subhurd-boot`,
@@ -271,7 +271,7 @@ Override defaults with `make PREFIX=/path HURDKIT_DIR=/path (or HURD=/path)`.
 
 ```sh
 make            # cross-build tools, bootstrap image, syntax-check scripts
-make check      # host-side checks (tests/test-init, sh -n, ELF listing)
+make check      # host-side checks (build/tests/*, sh -n, ELF listing)
 make bootstrap  # rebuild bootstrap.img + patched ext2fs/startup artifacts
 ```
 
@@ -341,8 +341,20 @@ Before starting subhurds, the overlay store must be reachable:
 `upper/<name>`/`work/<name>` live under the seal, and the mount point
 is `$SUBHURD_OVERLAY_MNT/<name>`. `SUBHURD_BASE` overrides the
 `/var/lib/subhurds` state directory used by all the scripts. There is
-no base-device setting (the lower is the live top-level tree). A stray
-legacy `root.delta` is ignored.
+no base-device setting (the lower is the live top-level tree).
+
+**Sharing directories with the top level.** The lower is the live
+top-level `/`, so reads are shared live: a path the child has not
+written still resolves to the top level's current file, and
+top-level changes are visible inside the child immediately. The
+first write to a merged path copies it up into the child's upper
+(regular files, symlinks, devices, FIFOs — and, for translated
+nodes, the passive translator *record*, so both levels run their
+own instance of the service). After copy-up the two levels
+diverge: bidirectional writable sharing of one directory is not
+supported — use the upper for child-owned state and top-level
+writes for data the child should observe, or mask paths the child
+must not see at all (see [Masking](#masking-identity-and-extra-files)).
 
 ### Networking setup
 
@@ -434,7 +446,7 @@ subhurd-del NAME
 ephemeral subhurd (torn down when the session ends or the idle timeout is
 reached). Run it on the target Hurd system as root, in the foreground.
 
-By default it listens on `127.0.0.1:3333` and keeps a warm pool of parked
+By default it listens on `127.0.0.1:2222` and keeps a warm pool of parked
 subhurds ready to reduce connection latency.
 
 ```sh
@@ -454,7 +466,7 @@ ssh -p 9000 <user>@192.168.2.100
 Common options:
 
 - `-a ADDR` - listen address (default `127.0.0.1`)
-- `-p PORT` - listen port (default `3333`)
+- `-p PORT` - listen port (default `2222`)
 - `-c CAP` - maximum concurrent ephemeral subhurds
 - `-k POOL` - number of parked (pre-booted) subhurds to keep warm; if omitted,
   a value is derived automatically. With `POOL > 0` a refill loop boots
@@ -482,6 +494,43 @@ On a fresh upper's first boot, `subhurd-init` replaces the top level's
 identity files through the sealed overlay (hostname, machine-id, network
 config, locked passwords, fresh SSH host keys). Later boots of the same
 upper skip this, so persistent subhurds keep their identity.
+
+**Ordering is load-bearing.** `subhurd-init` first seals the overlay
+root port (NULL parent: `..` at `/` stays at `/`, so the child cannot
+escape to the top level by path), installs it as CRDIR+CWDIR, and
+only then writes any mask. Every mask write therefore resolves
+through the overlay and copies up into the child's upper; the top
+level's files are never modified. The completion marker
+(`/etc/subhurd-id` in the upper) is written **last**, so a crash
+mid-mask leaves the upper unmarked and the next boot re-applies the
+full list instead of skipping a half-masked identity.
+
+Built-in masks and replacements (first boot only):
+
+- `/etc/hostname`, `/etc/machine-id` — child's own identity
+- `/etc/network/interfaces`, `/etc/hosts` — child's slot addressing
+- `/etc/fstab` — emptied (the top-level root device does not exist
+  as a devnode inside the child)
+- `/etc/shadow`, `/etc/gshadow` — rewritten locked (derived from
+  passwd/group); password auth is refused, the harness key is the
+  only way in
+- `/etc/shadow-`, `/etc/passwd-`, `/etc/gshadow-`, `/etc/group-`
+  backups — truncated when present (image-dependent leftovers of
+  top-level password edits)
+- `/home` — whiteouted in the upper, so top-level home directories
+  are invisible inside the child
+- `/root/.ssh` created `0700`, `authorized_keys` forced `0600`
+- `/etc/ssh/ssh_host_*` — deleted top-level host keys; the child
+  generates its own (`ssh-keygen -A` hook)
+- `/var/lib/subhurds/upper-store`, `/var/lib/subhurds/mnt` —
+  whiteouts seeded by the launcher on fresh uppers, hiding the
+  sealed store and sibling mount points from the child
+
+Anything else readable in the lower (binaries, libraries, the rest
+of `/etc`, `/usr`, …) is shared read-only until the child writes it,
+at which point the overlay copies it up (see
+[Sharing directories](#upper-store-and-mount-points)). Mask anything
+sensitive beyond the built-in list with `--mask-file` below.
 
 You can additionally truncate operator-chosen files to empty in the
 subhurd (the base image keeps its copy) with a mask list — one absolute
@@ -576,12 +625,13 @@ tcpsplice <target-ip:port>
   (patch 0001), bootstrap image (`mkbootstrap.py`), pid-1 seal handoff
 - Subhurd init wrapper, boot script, gatekeeper, TCP splice helper, and
   management scripts (add/del/list/diff over the upper store)
-- Installation layout and Debian packaging target (no delta-seed)
+- Installation layout and Debian packaging target
 
 ### Host-checked
 
-- `make check` runs `tests/test-init`, shell syntax checks, and verifies built
-  artifacts
+- `make check` runs the host suites (`build/tests/test-init`,
+  `build/tests/test-init-helpers`, `build/tests/test-gate`), shell
+  syntax checks, and verifies built artifacts
 - Host-side checks exercised so far include `subhurd-init` md5sum plumbing,
   `tcpsplice` listen/stdio and refused-target behavior, gatekeeper refusal and
   boot-failure teardown paths, and `subhurd-diff` behavior over overlay uppers

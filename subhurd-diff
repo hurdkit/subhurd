@@ -1,6 +1,6 @@
 #!/bin/bash
-# subhurd-diff NAME [DIR]: modified-files tree of a subhurd (05-scripts.md,
-# overlay plan §10).  Pure shell over existing tools; a snapshot, not
+# subhurd-diff NAME [DIR]: modified-files tree of a subhurd.
+# Pure shell over existing tools; a snapshot, not
 # a live view: run it when you look.
 #
 # Overlay-backed (normal now): the upper directory IS the
@@ -16,7 +16,11 @@
 set -e
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
-NAME=$1
+NAME=${1:-}
+[ -n "$NAME" ] || { echo "usage: subhurd-diff NAME [DIR]" >&2; exit 2; }
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-diff: bad NAME: $NAME" >&2; exit 2 ;;
+esac
 OUT=${2:-$BASE/$NAME/modified}
 UPPER=$STORE/upper/$NAME
 
