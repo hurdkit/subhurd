@@ -22,8 +22,9 @@ usage () {
 usage: subhurd-diff NAME [DIR]
 Copy NAME's modified-files tree (its overlay upper) to DIR
 (default $BASE/<NAME>/modified); deletions are listed in
-DIR/.deleted.  Snapshot only: nothing applies it back (see
-subhurd-snapshot / subhurd-clone for upper-level snapshots).
+DIR/.deleted.  Replay a tree with subhurd-apply; package one
+with subhurd-export (see also subhurd-snapshot / subhurd-clone
+for upper-level snapshots).
 EOF
 }
 
@@ -53,10 +54,31 @@ if [ -d "$UPPER" ]; then
   # cp -a preserves symlinks/fifos/devices/modes without root).
   find "$UPPER" -mindepth 1 -print0 | while IFS= read -r -d '' f; do
     rel=${f#"$UPPER"/}
+    # Live translator/runtime dirs hold the source boot's state;
+    # their nodes hang/EIO once the boot is stopped (snapshot and
+    # clone skip them the same way).  Fresh uppers recreate them.
+    case "$rel" in
+      proc|proc/*|servers|servers/*|run|run/*) continue ;;
+    esac
     if [ "$(basename "$rel")" = .wh..wh..opq ]; then
       echo "$(dirname "$rel")/" >> "$OUT/.deleted"
       continue
     fi
+    # A same-layer OCI marker hides its target in this layer only
+    # (overlayfs converts it on first write through the overlay,
+    # but an upper written behind the mount may still carry it).
+    # The marker itself is never copied, and a target beside it
+    # is listed, not copied, so the tree matches the merged view.
+    case "$(basename "$rel")" in
+      .wh.*)
+        tgt=$(dirname "$rel")
+        case "$tgt" in
+          .) tgt= ;;
+          *) tgt="$tgt/" ;;
+        esac
+        echo "${tgt}$(basename "$rel" | sed 's/^\.wh\.//')" >> "$OUT/.deleted"
+        continue ;;
+    esac
     rec=$(showtrans "$f" 2>/dev/null || true)
     # showtrans prints the translator argv; a whiteout record is
     # exactly the chrdev 0 0 passive record (no other device stats
@@ -67,9 +89,28 @@ if [ -d "$UPPER" ]; then
         echo "$rel" >> "$OUT/.deleted"
         continue ;;
     esac
-    mkdir -p "$OUT/$(dirname "$rel")"
-    cp -a "$f" "$OUT/$rel"
+    # Directories are mkdir-only (cp -a on a pre-created dir
+    # copies the whole tree inside it, marker and all: the
+    # snapshot/clone nesting trap).
+    if [ -d "$f" ] && [ ! -L "$f" ]; then
+      mkdir -p "$OUT/$rel"
+    else
+      mkdir -p "$OUT/$(dirname "$rel")"
+      cp -a "$f" "$OUT/$rel"
+    fi
   done
+  # A same-layer .wh.<target> hides the target beside it in an
+  # unconverted upper: drop it from the tree if the walk copied
+  # it before seeing the marker (it is already listed).
+  while IFS= read -r line; do
+    case "$line" in
+      */) continue ;;
+      *)
+        [ -e "$OUT/$line" ] || continue
+        rm -f "$OUT/$line"
+        ;;
+    esac
+  done < "$OUT/.deleted"
   echo "modified tree in $OUT (deletions in $OUT/.deleted)"
   exit 0
 fi

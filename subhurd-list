@@ -25,8 +25,8 @@ case "${1:-}" in
     exit 0 ;;
 esac
 
-printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s\n' \
-  NAME IP SLOT UPPER-KIB PORT PARENT MODE STATE
+printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s %s\n' \
+  NAME IP SLOT UPPER-KIB PORT PARENT MODE QUOTA-KIB STATE
 for d in $BASE/*/; do
   [ -f "$d/config" ] || continue
   NAME=${d%/}; NAME=${NAME##*/}
@@ -37,6 +37,8 @@ for d in $BASE/*/; do
   MODE=$(awk '/^mode /{print $2}' "$d/config")
   PARENT=$(awk '/^parent /{print $2}' "$d/config")
   [ -n "$PARENT" ] || PARENT=top
+  QUOTA=$(awk '/^quota /{print $2}' "$d/config")
+  case "$QUOTA" in ''|*[!0-9]*) QUOTA=0 ;; esac
   KIB=
   if [ -d "$STORE/upper/$NAME" ]; then
     KIB=$(du -sk "$STORE/upper/$NAME" 2>/dev/null | cut -f1)
@@ -51,8 +53,14 @@ for d in $BASE/*/; do
   else
     STATE=stale
   fi
-  printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s\n' \
-    "$NAME" "$IP" "$SLOT" "${KIB:-0}" "$PORT" "$PARENT" "$MODE" "$STATE"
+  printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s %s\n' \
+    "$NAME" "$IP" "$SLOT" "${KIB:-0}" "$PORT" "$PARENT" "$MODE" "$QUOTA" "$STATE"
+  # Over quota: the upper has outgrown its recorded cap (writes now
+  # fail EDQUOT at the overlay; free space or raise with
+  # subhurd-config NAME quota=...).
+  if [ "$QUOTA" -gt 0 ] 2>/dev/null && [ "${KIB:-0}" -gt "$QUOTA" ] 2>/dev/null; then
+    echo "  warning: $NAME upper ${KIB} KiB exceeds quota $QUOTA KiB (EDQUOT on growth)"
+  fi
   case "$NAME" in
     eph-*) ;;
     *)

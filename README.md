@@ -79,6 +79,8 @@ subhurd-logs demo           # console + hook logs in one place
 subhurd-console demo        # read-only attach to the boot console stream
 
 subhurd-diff demo           # snapshot of changes (optional)
+subhurd-export demo out.tar # package the changes as a tar (optional)
+subhurd-apply demo out.tar  # replay them into a stopped subhurd
 subhurd-snapshot demo v1    # copy a stopped upper to .snapshots/
 subhurd-clone demo:STAMP fork1  # fork a snapshot into a new subhurd
 subhurd-rename demo demo2   # rename a stopped subhurd
@@ -123,9 +125,9 @@ when the session ends or times out. Omit `-a`/`-p` to use the default
 | `SUBHURD_OVERLAY_MNT` | `$SUBHURD_BASE/mnt` | `subhurd-boot`, `subhurd-del`, `subhurd-gate` |
 | `SUBHURD_OVERLAYFS` | `/hurd/overlayfs` | `subhurd-boot` (translator path) |
 | `SUBHURD_BOOTSTRAP` | `$SUBHURD_BASE/bootstrap.img` | `subhurd-boot` (bootstrap image) |
-| `SUBHURD_MAXSLOTS` | `63` | `subhurd-add`, `subhurd-gate` |
+| `SUBHURD_MAXSLOTS` | `63` | `subhurd-claim-slot` (via `subhurd-add`/`subhurd-clone`), `subhurd-gate`, `subhurd-config` (slot-edit range; ceiling 245) |
 | `SUBHURD_SSH_TIMEOUT` | `120` | `subhurd-add` (seconds to wait for sshd) |
-| `SUBHURD_TERM_GRACE` | `10` | `subhurd-del` (seconds before SIGKILL) |
+| `SUBHURD_PARENT_KEY` | `$BASE/parent.key` | `subhurd-add`, `subhurd-status` (nested prep/probe ssh key) |
 | `SUBHURD_BOOT_TIMEOUT` | `60` | `subhurd-gate` (seconds to wait for sshd) |
 | `SUBHURD_PARKED_MEM_MB` | `256` | `subhurd-gate` (MiB budget per parked subhurd) |
 | `SUBHURD_BOOT` | `/var/lib/subhurds/bin/subhurd-boot` | `subhurd-gate -b` |
@@ -153,6 +155,14 @@ which override these variables for nonstandard installations.
 - **Change inspection:** `subhurd-diff` walks the subhurd's upper
   directory (the modified-files tree; whiteouts become `.deleted`)
   to produce a snapshot of modified/added files and deleted paths.
+  `subhurd-export NAME [FILE|-]` packages that tree as a tar
+  (default `$BASE/<NAME>/export.tar`, `-` for stdout);
+  `subhurd-apply NAME FILE|DIR` replays an export (or a diff tree)
+  into a stopped subhurd's upper: entries replace same-path state,
+  `.deleted` lines become whiteouts (opaque dirs seed
+  `.wh..wh..opq`), and crafted archives (absolute/`..` paths,
+  `.wh.*` file members, symlink escapes) are refused before
+  anything is written.
 
 ```mermaid
 flowchart TB
@@ -493,11 +503,15 @@ subhurd-del NAME
   upper with a snapshot's `upper/` copy, start.
   `subhurd-rename OLD NEW` moves a stopped subhurd (dir, upper,
   work, config name). `subhurd-config NAME [KEY=VALUE]` shows or
-  edits `slot`/`ip`/`port` on a stopped subhurd (slot moves claim
-  atomically). `subhurd-gc [--dry-run]` reclaims orphaned gate
+  edits `slot`/`ip`/`port`/`quota`/`layer-timeout` on a stopped
+  subhurd (slot moves claim atomically). `layer-timeout=<seconds>`
+  bounds each RPC into a layer (a hung layer fails `ETIMEDOUT`
+  instead of wedging lookups under node locks); 0 = unbounded. `subhurd-gc [--dry-run]` reclaims orphaned gate
   ephemerals, unowned uppers and unclaimed slots; persistent stale
-  subhurds are reported, never deleted. Uppers still have no quota;
-  `subhurd-list` shows sizes.
+  subhurds are reported, never deleted. Uppers may carry a recorded
+  quota (`subhurd-config NAME quota=…`); `subhurd-list` shows sizes
+  and warns when an upper exceeds its cap (writes then fail
+  `EDQUOT` at the overlay).
 - **Nested boots:** `subhurd-add NAME --parent PARENT` boots NAME
   over PARENT's merged overlay root via explicit `--lowerdir` (own
   upper/slot; `parent` + `depth` recorded in config). Each parent
@@ -546,7 +560,7 @@ subhurd-del NAME
     subhurd-start leaf   # leaf is its own top-level subhurd
 
   Each level there is a sibling top-level subhurd. True nested
-  booting (full B, depth to 3 with top-level reachability) is
+  booting (full B, depth to 4 with top-level reachability) is
   above.
 - **`subhurd-del`:** stops the boot/splice helpers, goaways the overlay
   mount (`settrans -g`, overlay pid as backstop), removes the subhurd's
@@ -698,6 +712,18 @@ subhurd-diff NAME [OUTDIR]
 - Records whiteouts (deleted paths) in `<OUTDIR>/.deleted`, never copied;
   opaque dirs note their path there contents-wise.
 - No base device needed (the upper is walked directly).
+- `subhurd-export NAME [FILE|-]` packages the same tree as a tar
+  (default `$BASE/<NAME>/export.tar`; `-` writes to stdout). The
+  tar carries modes, ownership, symlinks, fifos and devices, so an
+  export is byte-faithful where a plain tree is best-effort.
+- `subhurd-apply NAME FILE|DIR` replays an export tar (or a diff
+  tree) into NAME's *stopped* upper: entries replace same-path
+  state (merge, not atomic; re-apply is idempotent), `.deleted`
+  lines become chrdev-0:0 whiteouts (trailing-`/` lines seed
+  `.wh..wh..opq`), and absolute/`..` paths, `.wh.*` file members
+  and symlink-ancestor escapes are refused before anything is
+  written. Snapshot the target afterwards (`subhurd-snapshot`)
+  to record the applied state.
 
 ### Low-level forwarding helper
 

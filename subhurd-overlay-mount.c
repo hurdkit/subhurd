@@ -264,30 +264,62 @@ main (int argc, char **argv)
   error_t err;
 
   const char *lowerdir_path = NULL;
-  if (argc != 2 && argc != 3)
+  const char *quota_arg = NULL;
+  const char *timeout_arg = NULL;
+  if (argc < 2 || argc > 4)
     {
-      fprintf (stderr, "usage: subhurd-overlay-mount NAME [--lowerdir=PATH]\n");
+      fprintf (stderr, "usage: subhurd-overlay-mount NAME [--lowerdir=PATH] [--quota=KIB] [--layer-timeout=SEC]\n");
       return 2;
     }
   name = argv[1];
-  if (argc == 3)
+  for (int i = 2; i < argc; i++)
     {
-      /* Explicit lower (nesting): PATH is looked up under CRDIR and
-	 handed to the translator as its CRDIR port with
-	 --lowerdir=/ under it.  Without it, CRDIR itself is the lower
-	 (the historical top-level-only behaviour). */
-      if (strncmp (argv[2], "--lowerdir=", 11) != 0 || !argv[2][11])
+      if (!strncmp (argv[i], "--lowerdir=", 11) && argv[i][11])
+	lowerdir_path = argv[i] + 11;
+      else if (!strncmp (argv[i], "--quota=", 8) && argv[i][8])
+	quota_arg = argv[i] + 8;
+      else if (!strncmp (argv[i], "--layer-timeout=", 16) && argv[i][16])
+	timeout_arg = argv[i] + 16;
+      else
 	{
-	  fprintf (stderr, "usage: subhurd-overlay-mount NAME [--lowerdir=PATH]\n");
+	  fprintf (stderr, "usage: subhurd-overlay-mount NAME [--lowerdir=PATH] [--quota=KIB] [--layer-timeout=SEC]\n");
 	  return 2;
 	}
-      lowerdir_path = argv[2] + 11;
     }
   if (!*name || strchr (name, '/') || !strcmp (name, ".")
       || !strcmp (name, ".."))
     {
       fprintf (stderr, "subhurd-overlay-mount: bad NAME '%s'\n", name);
       return 2;
+    }
+  if (timeout_arg)
+    {
+      /* overlayfs re-validates; reject here with our own usage. */
+      const char *q = timeout_arg;
+      size_t qlen = 0;
+      while (q[qlen] && q[qlen] >= '0' && q[qlen] <= '9')
+	qlen++;
+      if (!q[0] || q[qlen] || qlen > 9)
+	{
+	  fprintf (stderr, "subhurd-overlay-mount: bad --layer-timeout (seconds): %s\n",
+		   timeout_arg);
+	  return 2;
+	}
+    }
+  if (quota_arg)
+    {
+      /* overlayfs re-validates (and bounds) the value; reject here
+	 so a hand-run launcher fails with its own usage. */
+      const char *q = quota_arg;
+      size_t qlen = 0;
+      while (q[qlen] && q[qlen] >= '0' && q[qlen] <= '9')
+	qlen++;
+      if (!q[0] || q[qlen] || qlen > 15)
+	{
+	  fprintf (stderr, "subhurd-overlay-mount: bad --quota (KiB count): %s\n",
+		   quota_arg);
+	  return 2;
+	}
     }
 
   store_path_buf = strdup (env_or ("SUBHURD_UPPER_STORE", DEF_STORE));
@@ -437,6 +469,22 @@ main (int argc, char **argv)
       || argz_add (&argz, &argz_len, uopt)
       || argz_add (&argz, &argz_len, wopt))
     error (1, ENOMEM, "argz_add");
+  if (timeout_arg)
+    {
+      char *topt = NULL;
+      if (asprintf (&topt, "--layer-timeout=%s", timeout_arg) < 0
+	  || argz_add (&argz, &argz_len, topt))
+	error (1, ENOMEM, "argz_add layer-timeout");
+      free (topt);
+    }
+  if (quota_arg)
+    {
+      char *qopt = NULL;
+      if (asprintf (&qopt, "--upperdir-quota=%s", quota_arg) < 0
+	  || argz_add (&argz, &argz_len, qopt))
+	error (1, ENOMEM, "argz_add quota");
+      free (qopt);
+    }
 
   memset (ports, 0, sizeof ports);
   memset (ints, 0, sizeof ints);

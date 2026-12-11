@@ -705,7 +705,7 @@ md5_hex (const char *s, char out[33])
   md5_update (&ctx, s, strlen (s));
   md5_final (&ctx, digest);
   for (i = 0; i < 16; i++)
-    sprintf (out + 2 * i, "%02x", digest[i]);
+    snprintf (out + 2 * i, 33 - 2 * i, "%02x", digest[i]);
   out[32] = '\0';
   return 0;
 }

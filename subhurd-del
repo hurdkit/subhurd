@@ -54,10 +54,19 @@ SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
 "$BASE/bin/subhurd-teardown" "$NAME"
 
 sleep 1
-rm -rf "$DIR"
+# Plain rm -rf first; an upper/<NAME>/proc translator node left by
+# a wedged boot can refuse unlink ("Device or resource busy").
+# Leave residue for subhurd-gc (which goaways leftover translator
+# nodes and retries) rather than failing the delete here.  Test
+# the path itself, not rm's exit code: rm can remove the tree yet
+# still exit nonzero on a vanished entry.
+rm -rf "$DIR" 2>/dev/null
+[ -e "$DIR" ] && echo "subhurd-del: warning: residue remains under $DIR; 'subhurd-gc' will retry" >&2 || true
 # Ephemeral and persistent deletes both remove this subhurd's upper
 # (the successor to root.delta) and its work dir.  NEVER rm the
 # whole store from one delete (segments, other subhurds).
-rm -rf "$STORE/upper/$NAME" "$STORE/work/$NAME"
+rm -rf "$STORE/upper/$NAME" "$STORE/work/$NAME" 2>/dev/null
+{ [ -e "$STORE/upper/$NAME" ] || [ -e "$STORE/work/$NAME" ]; } \
+  && echo "subhurd-del: warning: residue remains in $STORE/{upper,work}/$NAME; 'subhurd-gc' will retry" >&2 || true
 [ -n "${SLOT:-}" ] && rmdir "$BASE/.slots/$SLOT" 2>/dev/null || true
 echo "subhurd $NAME deleted"

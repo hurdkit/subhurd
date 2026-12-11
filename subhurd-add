@@ -21,18 +21,25 @@ IP=
 PORT=
 MASK_FILE=
 PARENT=
+QUOTA=
+LTIMEOUT=
 usage () {
   cat <<'EOF'
 usage: subhurd-add NAME [--ip IP] [--port PORT] [--mask-file FILE]
-                       [--parent PARENT]
+                       [--parent PARENT] [--quota KIB] [--layer-timeout SEC]
 Create and start a persistent subhurd NAME (idempotent: a running
 NAME reports its port, a stopped NAME is started in place).
   --ip IP            guest IP (default 10.0.2.(slot+10))
   --port PORT        host splice port (default 2200+slot)
   --mask-file FILE   extra first-boot masks (see README Masking)
   --parent PARENT    nest NAME over running PARENT's overlay root
-                     (own upper/slot/IP; depth to 3; reachable from
+                     (own upper/slot/IP; depth to 4; reachable from
                      the top level via its splice port)
+  --quota KIB        upper byte quota in KiB (0 = unlimited;
+                     enforced by overlayfs as EDQUOT)
+  --layer-timeout SEC  per-RPC layer bound in seconds (0 = none;
+                     a hung layer fails ETIMEDOUT instead of
+                     wedging the overlay)
 EOF
 }
 while [ $# -gt 0 ]; do
@@ -44,6 +51,10 @@ while [ $# -gt 0 ]; do
     --port=*) PORT=${1#--port=}; shift ;;
     --parent) PARENT=$2; shift 2 ;;
     --parent=*) PARENT=${1#--parent=}; shift ;;
+    --quota) QUOTA=$2; shift 2 ;;
+    --quota=*) QUOTA=${1#--quota=}; shift ;;
+    --layer-timeout) LTIMEOUT=$2; shift 2 ;;
+    --layer-timeout=*) LTIMEOUT=${1#--layer-timeout=}; shift ;;
     --mask-file) MASK_FILE=$2; shift 2 ;;
     --mask-file=*) MASK_FILE=${1#--mask-file=}; shift ;;
     -*) usage >&2; exit 2 ;;
@@ -51,6 +62,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$NAME" ] || { usage >&2; exit 2; }
+case "$QUOTA" in
+  ''|*[!0-9]*) [ -n "$QUOTA" ] && { echo "subhurd-add: bad --quota (KiB count): $QUOTA" >&2; exit 2; } ;;
+esac
+case "$QUOTA" in
+  ????????????????*) echo "subhurd-add: --quota too large (KiB): $QUOTA" >&2; exit 2 ;;
+esac
+case "$LTIMEOUT" in
+  ''|*[!0-9]*) [ -n "$LTIMEOUT" ] && { echo "subhurd-add: bad --layer-timeout (seconds): $LTIMEOUT" >&2; exit 2; } ;;
+esac
+case "$LTIMEOUT" in
+  ??????????*) echo "subhurd-add: --layer-timeout too large (seconds): $LTIMEOUT" >&2; exit 2 ;;
+esac
 if [ -n "$MASK_FILE" ] && [ ! -r "$MASK_FILE" ]; then
   echo "subhurd-add: --mask-file $MASK_FILE not readable" >&2; exit 2
 fi
@@ -71,18 +94,25 @@ case "$PARENT" in
     [ -n "$PARENT" ] && { echo "subhurd-add: bad --parent: $PARENT" >&2; exit 2; } ;;
 esac
 if [ -n "$PARENT" ]; then
+  # Ephemeral parents are refused: gate-owned sessions are swept
+  # on gate restart/idle timeout, so a child nested under one
+  # would dangle when the eph dies (its lower root and mux fabric
+  # vanish).  Nest only under persistent subhurds.
   case "$PARENT" in
-    eph-*) echo "subhurd-add: --parent must be persistent (not eph-*)" >&2; exit 1 ;;
+    eph-*) echo "subhurd-add: --parent must be persistent (not eph-*: gate sessions are swept, nest under a persistent subhurd)" >&2; exit 1 ;;
   esac
   [ -f "$BASE/$PARENT/config" ] || { echo "subhurd-add: --parent $PARENT has no config" >&2; exit 1; }
   [ "$PARENT" != "$NAME" ] || { echo "subhurd-add: --parent must differ from NAME" >&2; exit 2; }
   PDEPTH0=$(awk '/^depth /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
   case "$PDEPTH0" in ''|*[!0-9]*) PDEPTH0=0 ;; esac
   # Depth cap: each level adds an overlayfs nesting hop and a
-  # splice hop (see the reachability note below).  Depth 1 and 2
-  # are live-proven; depth 3 is allowed by the same recursion,
-  # anything deeper is refused until it is exercised.
-  [ $((PDEPTH0 + 1)) -le 3 ] || { echo "subhurd-add: --parent $PARENT depth $PDEPTH0 exceeds the supported nesting depth (3)" >&2; exit 1; }
+  # splice hop (see the reachability note below).  Depths 1 and 2
+  # are live-proven by smoke; depth 3 is allowed by the same
+  # recursion and exercised by smoke; depth 4 is the cap.
+  # Anything deeper is refused until exercised.  Addressing is
+  # depth-generic (fabric 10.0.(2+depth).x), so the cap is a
+  # proof bound, not an addressing limit.
+  [ $((PDEPTH0 + 1)) -le 4 ] || { echo "subhurd-add: --parent $PARENT depth $PDEPTH0 exceeds the supported nesting depth (4)" >&2; exit 1; }
   # Top-level reachability is a splice CHAIN: the top-level splice
   # lands on the parent's relay splice, which lands on the child's
   # sshd.  The parent must have a recorded splice port (every
@@ -217,8 +247,8 @@ else
   else
     MUXFIELD="eth0m/$SLOT"
   fi
-  printf 'name %s\nslot %s\nip %s\nmux %s\nport %s\nmode persistent\ncreated %s\nparent %s\ndepth %s\n' \
-    "$NAME" "$SLOT" "$IP" "$MUXFIELD" "$PORT" "$(date +%s)" "${PARENT:-top}" "${DEPTH:-0}" > "$DIR/config"
+  printf 'name %s\nslot %s\nip %s\nmux %s\nport %s\nmode persistent\ncreated %s\nparent %s\ndepth %s\nquota %s\nlayer-timeout %s\n' \
+    "$NAME" "$SLOT" "$IP" "$MUXFIELD" "$PORT" "$(date +%s)" "${PARENT:-top}" "${DEPTH:-0}" "${QUOTA:-0}" "${LTIMEOUT:-0}" > "$DIR/config"
   # Record the nested subnet gateway for teardown/prep symmetry:
   # the parent (.2 of its fabric /24) owns it on its mux; children
   # derive the same gateway by default in subhurd-init, so this is
@@ -355,6 +385,35 @@ if [ -n "$PARENT" ]; then
 fi
 BOOTARGS=
 [ -f "$DIR/extra-mask" ] && BOOTARGS="$BOOTARGS --mask-file=$DIR/extra-mask"
+# Quota (KiB of upper allocated bytes; 0 = unlimited): the recorded
+# value wins on restart, an explicit --quota overrides it for this
+# boot (and is recorded).  subhurd-boot forwards it to the launcher.
+QUOTA_REC=$(awk '/^quota /{print $2}' "$DIR/config" 2>/dev/null)
+case "$QUOTA_REC" in ''|*[!0-9]*) QUOTA_REC=0 ;; esac
+if [ -n "$QUOTA" ]; then
+  QUOTA_REC=$QUOTA
+  if ! grep -q '^quota ' "$DIR/config" 2>/dev/null; then
+    printf 'quota %s\n' "$QUOTA_REC" >> "$DIR/config"
+  else
+    # Rewrite the recorded line in place (stopped or restarting:
+    # never while the splice/boot of another add owns it).
+    sed -i "s/^quota .*/quota $QUOTA_REC/" "$DIR/config"
+  fi
+fi
+[ -n "$QUOTA_REC" ] && [ "$QUOTA_REC" != 0 ] && BOOTARGS="$BOOTARGS --quota=$QUOTA_REC"
+# Layer timeout (seconds per layer RPC; 0 = unbounded): same
+# recorded-wins / explicit-override rule as quota above.
+LTIMEOUT_REC=$(awk '/^layer-timeout /{print $2}' "$DIR/config" 2>/dev/null)
+case "$LTIMEOUT_REC" in ''|*[!0-9]*) LTIMEOUT_REC=0 ;; esac
+if [ -n "$LTIMEOUT" ]; then
+  LTIMEOUT_REC=$LTIMEOUT
+  if ! grep -q '^layer-timeout ' "$DIR/config" 2>/dev/null; then
+    printf 'layer-timeout %s\n' "$LTIMEOUT_REC" >> "$DIR/config"
+  else
+    sed -i "s/^layer-timeout .*/layer-timeout $LTIMEOUT_REC/" "$DIR/config"
+  fi
+fi
+[ -n "$LTIMEOUT_REC" ] && [ "$LTIMEOUT_REC" != 0 ] && BOOTARGS="$BOOTARGS --layer-timeout=$LTIMEOUT_REC"
 if [ -n "$PARENT" ]; then
   BOOTARGS="$BOOTARGS --lowerdir=$MNT_ROOT/$PARENT --parent=$PARENT --parent-ip=$PARENT_IP"
 fi

@@ -34,12 +34,14 @@ set -e
 usage () {
     cat <<'EOF'
 usage: subhurd-boot NAME SLOT IP [--mask-file=PATH] [--lowerdir=PATH]
-       [--parent=NAME] [--parent-ip=IP]
+       [--parent=NAME] [--parent-ip=IP] [--quota=KIB] [--layer-timeout=SEC]
 Boot NAME on SLOT with guest IP: start-or-reuse its overlay mount,
 generate the boot script, exec `boot` (console to console.log).
 --lowerdir=PATH nests NAME over PATH (default: TOP LEVEL root /).
 --parent/--parent-ip bind a nested child's eth0 to PARENT's mux
 vdev SLOT (parent must already route 10.0.3.2 to that vdev).
+--quota=KIB caps the upper at KIB KiB (overlayfs EDQUOT; 0=none).
+--layer-timeout=SEC bounds each overlayfs layer RPC (0=none).
 Internal: subhurd-add/gate call this; nested adds pass --lowerdir.
 EOF
 }
@@ -54,11 +56,16 @@ LOWERDIR=${SUBHURD_LOWERDIR:-}
 GATEWAY=${SUBHURD_GATEWAY:-}
 PARENT=${SUBHURD_PARENT:-}
 PARENT_IP=${SUBHURD_PARENT_IP:-}
-for _opt in "${4:-}" "${5:-}" "${6:-}" "${7:-}"; do
+QUOTA=${SUBHURD_QUOTA:-}
+LTIMEOUT=${SUBHURD_LAYER_TIMEOUT:-}
+shift 3 2>/dev/null || true
+for _opt in "$@"; do
     case "$_opt" in
         --mask-file=*) MASK_FILE=${_opt#--mask-file=} ;;
         --lowerdir=*) LOWERDIR=${_opt#--lowerdir=} ;;
         --gateway=*) GATEWAY=${_opt#--gateway=} ;;
+        --quota=*) QUOTA=${_opt#--quota=} ;;
+        --layer-timeout=*) LTIMEOUT=${_opt#--layer-timeout=} ;;
         --parent=*) PARENT=${_opt#--parent=} ;;
         --parent-ip=*) PARENT_IP=${_opt#--parent-ip=} ;;
         '') ;;
@@ -94,6 +101,20 @@ esac
 case "$PARENT_IP" in
   ''|*[!0-9.]*) [ -n "$PARENT_IP" ] && { echo "subhurd-boot: bad --parent-ip: $PARENT_IP" >&2; exit 2; } ;;
 esac
+case "$QUOTA" in
+  ''|*[!0-9]*) [ -n "$QUOTA" ] && { echo "subhurd-boot: bad --quota: $QUOTA" >&2; exit 2; } ;;
+esac
+# Reject quotas overlayfs would refuse or wrap (KiB * 1024 must fit
+# u64): more than 15 decimal digits is certainly too large.
+case "$QUOTA" in
+  ????????????????*) echo "subhurd-boot: --quota too large (KiB): $QUOTA" >&2; exit 2 ;;
+esac
+case "$LTIMEOUT" in
+  ''|*[!0-9]*) [ -n "$LTIMEOUT" ] && { echo "subhurd-boot: bad --layer-timeout: $LTIMEOUT" >&2; exit 2; } ;;
+esac
+case "$LTIMEOUT" in
+  ??????????*) echo "subhurd-boot: --layer-timeout too large (seconds): $LTIMEOUT" >&2; exit 2 ;;
+esac
 # Nested (full B): --lowerdir and --parent travel together, and the
 # parent address is required to verify the parent's nested route.
 # A nested boot without them would silently bind the top fabric and
@@ -117,13 +138,18 @@ fi
 # whiteouts on a fresh upper, seals the store, and prints the mount
 # path.  An existing live mount is reused as-is (idempotent restart:
 # persistent uppers keep their masks, host keys and state).
+# --quota forwards to the launcher as --upperdir-quota (KiB); the
+# work tree keeps its own small default there.
+MOUNTARGS=
+[ -n "$QUOTA" ] && [ "$QUOTA" != 0 ] && MOUNTARGS="--quota=$QUOTA"
+[ -n "$LTIMEOUT" ] && [ "$LTIMEOUT" != 0 ] && MOUNTARGS="$MOUNTARGS --layer-timeout=$LTIMEOUT"
 if [ -n "$LOWERDIR" ]; then
-    MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME" "--lowerdir=$LOWERDIR") || {
+    MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME" "--lowerdir=$LOWERDIR" $MOUNTARGS) || {
         echo "subhurd-boot: overlay mount failed for $NAME (lower $LOWERDIR)" >&2
         exit 1
     }
 else
-    MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME") || {
+    MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME" $MOUNTARGS) || {
         echo "subhurd-boot: overlay mount failed for $NAME" >&2
         exit 1
     }

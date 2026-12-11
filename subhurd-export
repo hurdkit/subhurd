@@ -1,0 +1,160 @@
+#!/bin/bash
+# subhurd-export NAME [FILE|-]: package NAME's changes as a tar
+# archive that subhurd-apply can replay into another subhurd.
+#
+# The archive is the .tar of subhurd-diff's modified tree: every file,
+# directory, symlink, fifo and device at its upper-relative path, plus
+# a .deleted manifest listing whiteouts (deleted paths) and opaque
+# directories.  Unlike subhurd-diff's plain directory, a tar carries
+# modes, ownership, symlinks, fifos, devices and (where the store
+# filesystem supports them) hard links through the copy, so an export
+# is byte-faithful in a way a cp -a tree is not.
+#
+# Whiteout detection is the same as subhurd-diff's: a whiteout stats
+# as chrdev 0:0, so the walk asks showtrans per candidate and any
+# node whose translator record is the chrdev 0 0 passive record is a
+# deletion, listed in .deleted and never archived.  An opaque
+# directory's .wh..wh..opq marker is noted the same way.
+#
+# FILE defaults to $BASE/<NAME>/export.tar; "-" writes to stdout
+# (for piping to a host or another guest).  Nothing is applied back:
+# use subhurd-apply to replay, or subhurd-snapshot/subhurd-clone for
+# whole-upper copies (see subhurd-diff's header for the snapshot
+# semantics: this export is a point-in-time copy of the upper, run
+# it when you look).
+set -e
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-export NAME [FILE|-]
+Package NAME's modified-files tree (its overlay upper) plus a
+.deleted manifest (whiteouts, opaque dirs) into a tar archive.
+FILE defaults to $BASE/<NAME>/export.tar; "-" writes tar to stdout.
+Replay with: subhurd-apply NAME FILE
+EOF
+}
+
+valid_name () {
+  case "$1" in
+    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+NAME=${1:-}
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+[ $# -le 2 ] || { usage >&2; exit 2; }
+valid_name "$NAME" || { echo "subhurd-export: bad NAME: $NAME" >&2; exit 2; }
+case "$NAME" in
+  eph-*) echo "subhurd-export: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
+esac
+OUT=${2:-$BASE/$NAME/export.tar}
+UPPER=$STORE/upper/$NAME
+
+[ -d "$BASE/$NAME" ] || { echo "subhurd-export: no such subhurd $NAME" >&2; exit 1; }
+[ -d "$UPPER" ] || { echo "subhurd-export: $NAME has no upper yet (never booted)" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || {
+  echo "subhurd-export: python3 is required but not found in PATH" >&2
+  exit 1
+}
+command -v tar >/dev/null 2>&1 || {
+  echo "subhurd-export: tar is required but not found in PATH" >&2
+  exit 1
+}
+
+# Build the tree exactly as subhurd-diff does (files copied out,
+# whiteouts to .deleted), then tar it from a staging dir so the
+# archive paths are upper-relative, never absolute.  Staging under
+# /tmp keeps a failed run from leaving a half-written export in
+# $BASE/<NAME>/.
+STAGE=$(mktemp -d) || exit 1
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/tree"
+: > "$STAGE/tree/.deleted"
+find "$UPPER" -mindepth 1 -print0 | while IFS= read -r -d '' f; do
+  rel=${f#"$UPPER"/}
+  # Live translator/runtime dirs hold the source boot's state;
+  # their nodes hang/EIO once the boot is stopped (snapshot and
+  # clone skip them the same way).  Fresh uppers recreate them.
+  case "$rel" in
+    proc|proc/*|servers|servers/*|run|run/*) continue ;;
+  esac
+  if [ "$(basename "$rel")" = .wh..wh..opq ]; then
+    echo "$(dirname "$rel")/" >> "$STAGE/tree/.deleted"
+    continue
+  fi
+  # A same-layer OCI marker hides its target in this layer only
+  # (overlayfs converts it on first write through the overlay, but
+  # an upper written behind the mount may still carry it).  The
+  # marker itself is never archived, and a target beside it is
+  # listed, not copied, so the export matches the merged view.
+  case "$(basename "$rel")" in
+    .wh.*)
+      tgt=$(dirname "$rel")
+      case "$tgt" in
+        .) tgt= ;;
+        *) tgt="$tgt/" ;;
+      esac
+      echo "${tgt}$(basename "$rel" | sed 's/^\.wh\.//')" >> "$STAGE/tree/.deleted"
+      continue ;;
+  esac
+  rec=$(showtrans "$f" 2>/dev/null || true)
+  # showtrans prints the translator argv; a whiteout record is
+  # exactly the chrdev 0 0 passive record (no other device stats
+  # 0:0 in practice, and overlayfs writes no other 0:0 node in
+  # the upper).
+  case "$rec" in
+    *chrdev*0*0*)
+      echo "$rel" >> "$STAGE/tree/.deleted"
+      continue ;;
+  esac
+  # Directories are mkdir-only (cp -a on a pre-created dir
+  # copies the whole tree inside it, marker and all: the
+  # snapshot/clone nesting trap).
+  if [ -d "$f" ] && [ ! -L "$f" ]; then
+  mkdir -p "$STAGE/tree/$rel"
+  else
+  mkdir -p "$STAGE/tree/$(dirname "$rel")"
+  cp -a "$f" "$STAGE/tree/$rel"
+  fi
+done
+
+# A same-layer .wh.<target> also marks (in an unconverted upper)
+# that the target non-directory beside it is hidden (a DIRECTORY
+# target beside the marker is the ordinary case: the marker
+# hides its contents below, not the directory itself, so it
+# stays in the tree and only the contents-wise /-suffixed form
+# is listed).  Drop a copied non-directory target if the walk
+# copied it before seeing the marker.
+while IFS= read -r line; do
+case "$line" in
+  */) continue ;;
+  *)
+    [ -e "$STAGE/tree/$line" ] || continue
+    [ -d "$STAGE/tree/$line" ] && continue
+    rm -f "$STAGE/tree/$line"
+    ;;
+esac
+done < "$STAGE/tree/.deleted"
+
+if [ "$OUT" = - ]; then
+  ( cd "$STAGE/tree" && tar -cf - . )
+else
+  mkdir -p "$(dirname "$OUT")"
+  # Write via a temp file in the destination dir, so a failed tar
+  # never leaves a truncated export.tar behind.
+  TMPOUT=$(mktemp "$(dirname "$OUT")/.export.XXXXXX") || exit 1
+  if ( cd "$STAGE/tree" && tar -cf "$TMPOUT" . ); then
+    mv "$TMPOUT" "$OUT"
+  else
+    rm -f "$TMPOUT"
+    echo "subhurd-export: tar failed for $NAME" >&2
+    exit 1
+  fi
+  echo "export of $NAME in $OUT (deletions in .deleted inside the archive)"
+fi

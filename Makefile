@@ -46,6 +46,7 @@ LIBDIR = $(PREFIX)/lib
 TOOLS = tcpsplice subhurd-gate subhurd-init subhurd-overlay-mount
 TOOL_BINS = $(addprefix build/,$(TOOLS))
 SCRIPTS = subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
+	  subhurd-export subhurd-apply \
 	  subhurd-net-setup subhurd-teardown subhurd-stop subhurd-start \
 	  subhurd-restart subhurd-status subhurd-logs subhurd-console \
 	  subhurd-snapshot subhurd-clone subhurd-rename subhurd-config \

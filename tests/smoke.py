@@ -438,7 +438,8 @@ def main():
                 step("deploy tools (scp loose files)")
                 guest_ssh(f"mkdir -p {BASE}/bin {BASE}/.slots {BASE}/mnt")
                 files = ["subhurd-add", "subhurd-del", "subhurd-list", "subhurd-boot",
-                         "subhurd-diff", "subhurd-net-setup", "subhurd-teardown",
+                         "subhurd-diff", "subhurd-export", "subhurd-apply",
+                         "subhurd-net-setup", "subhurd-teardown",
                          "subhurd-stop", "subhurd-start", "subhurd-restart",
                          "subhurd-status", "subhurd-logs", "subhurd-console",
                          "subhurd-snapshot", "subhurd-clone", "subhurd-rename",
@@ -865,6 +866,67 @@ def main():
                 raise Fail(f"depth-1 parent stop guard (want STOP1RC:1):\n{nst2[-1500:]}")
             step("  nest2 guards OK (status nested2 running depth2, stop nested1 refused)")
 
+            # Depth-3: great-grandchild nested3 --parent nested2
+            # (fabric 10.0.5.x, three relay hops to the top splice).
+            # Exercises the raised cap end to end: chain building is
+            # depth-generic, so this proves the recursion, not just
+            # the constant.
+            step("nest3: add nested3 --parent nested2 (depth 3), top-level login")
+            guest_ssh(f"rm -f /tmp/nest3add.done; nohup sh -c "
+                      f"'{BASE}/bin/subhurd-add nested3 --parent nested2; "
+                      "echo NEST3ADD:$? > /tmp/nest3add.done' >/tmp/nest3add.log 2>&1 &")
+            nest3done = poll_guest(
+                f"cat /tmp/nest3add.done /tmp/nest3add.log 2>/dev/null; "
+                f"cat {BASE}/nested3/config 2>/dev/null; "
+                f"{BASE}/bin/subhurd-status nested3 2>&1 | head -8",
+                lambda a: "NEST3ADD:" in a, 300, wait_tick=wait_tick)
+            if "parent nested2" not in nest3done or "depth 3" not in nest3done:
+                raise Fail(f"nested3 config/status:\n{nest3done[-1500:]}")
+            gip3 = ""
+            gport3 = ""
+            for line in nest3done.splitlines():
+                if line.startswith("ip "):
+                    gip3 = line.split()[1]
+                if line.startswith("port "):
+                    gport3 = line.split()[1]
+                parts = line.split()
+                if "ip" in parts and "port" in parts:
+                    gip3 = parts[parts.index("ip") + 1]
+                    gport3 = parts[parts.index("port") + 1]
+            if not gip3.startswith("10.0.5."):
+                raise Fail(f"nested3 IP not on depth-3 fabric (want 10.0.5.x): {gip3!r}\n{nest3done[-1000:]}")
+            if not gport3:
+                gport3 = "2211"
+            g3_out = ""
+            g3lines = []
+            for _try in range(5):
+                g3_out = guest_ssh(
+                    f"KN=/tmp/khg3; timeout 40 ssh -i /tmp/hkey2 -p {gport3} "
+                    f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$KN "
+                    f"-o ConnectTimeout=10 -o BatchMode=yes root@127.0.0.1 "
+                    f"'echo {LOGIN_MARKER}; hostname; id -u' 2>&1; echo G3RC:$?; rm -f $KN",
+                    timeout=90)
+                g3lines = marked_lines(g3_out)
+                if g3lines[:2] == ["nested3", "0"] and "G3RC:0" in g3_out:
+                    break
+                step(f"  nest3 login try {_try + 1} not ready; retrying")
+                time.sleep(5)
+            if g3lines[:2] != ["nested3", "0"] or "G3RC:0" not in g3_out:
+                raise Fail(f"nested3 top-level login (port {gport3}): {g3lines!r}\n{g3_out[-1500:]}")
+            step(f"  nest3 OK (nested3 @{gip3} depth3 via nested2, top-level ssh -p {gport3})")
+            nst3 = guest_ssh(f"{BASE}/bin/subhurd-status nested3 2>&1 | head -8; "
+                             f"{BASE}/bin/subhurd-stop nested2 2>&1; echo STOP2RC:$?",
+                             timeout=60)
+            if "parent nested2 depth 3" not in nst3 or "state running" not in nst3:
+                raise Fail(f"nested3 status:\n{nst3[-1500:]}")
+            if "STOP2RC:1" not in nst3:
+                raise Fail(f"depth-2 parent stop guard (want STOP2RC:1):\n{nst3[-1500:]}")
+            step("  nest3 guards OK (status nested3 running depth3, stop nested2 refused)")
+            # Depth-5 refusal is host-tested (cap check runs before
+            # any boot); the live depth-4 child is not booted here
+            # (four overlay hops is the cap proof bound, depth 3 is
+            # the exercised recursion).
+
         if run_phase("gate"):
             step("parked-pool gate login (guest :3399, -k 1, masked)")
             run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS, SSH_KEY,
@@ -1121,7 +1183,7 @@ def main():
             step("management tool --help coverage")
             helps = guest_ssh(
                 f"for t in subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-claim-slot "
-                f"subhurd-diff subhurd-net-setup subhurd-teardown "
+                f"subhurd-diff subhurd-export subhurd-apply subhurd-net-setup subhurd-teardown "
                 f"subhurd-stop subhurd-start subhurd-restart subhurd-status "
                 f"subhurd-logs subhurd-console subhurd-snapshot subhurd-clone "
                 f"subhurd-rename subhurd-config subhurd-gc; do "
@@ -1129,7 +1191,7 @@ def main():
                 f"{BASE}/bin/subhurd-gate -h >/dev/null 2>&1 && echo gate:ok || echo gate:FAIL; "
                 f"{BASE}/bin/tcpsplice --help >/dev/null 2>&1 && echo splice:ok || echo splice:FAIL",
                 timeout=60)
-            if ":FAIL" in helps or helps.count(":ok") < 19:
+            if ":FAIL" in helps or helps.count(":ok") < 21:
                 raise Fail(f"--help coverage incomplete:\n{helps[-2000:]}")
             step("  --help OK on all management tools")
 

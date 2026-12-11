@@ -33,7 +33,11 @@ MAXSLOTS=${SUBHURD_MAXSLOTS:-63}
 case "$MAXSLOTS" in
   ''|*[!0-9]*) echo "subhurd-claim-slot: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2 ;;
 esac
-[ "$MAXSLOTS" -ge 1 ] 2>/dev/null || { echo "subhurd-claim-slot: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2; }
+# Ceiling 245 matches subhurd-gate's MAX_SLOTS (slot+10 must stay
+# <= 255 in a /24); above it the gate clamps and would disagree
+# with the shell tools about the pool size.
+[ "$MAXSLOTS" -ge 1 ] && [ "$MAXSLOTS" -le 245 ] 2>/dev/null \
+  || { echo "subhurd-claim-slot: invalid SUBHURD_MAXSLOTS (1..245): $MAXSLOTS" >&2; exit 2; }
 
 mkdir -p "$BASE/.slots" 2>/dev/null || true
 

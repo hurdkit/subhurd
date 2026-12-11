@@ -62,6 +62,7 @@ mkdead () { # name: boot pid dead
 
 # --- --help coverage: every script exits 0 -------------------------
 for s in subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
+         subhurd-export subhurd-apply \
          subhurd-net-setup subhurd-teardown subhurd-stop subhurd-start \
          subhurd-restart subhurd-status subhurd-logs subhurd-console \
          subhurd-snapshot subhurd-clone subhurd-rename subhurd-config subhurd-gc; do
@@ -122,7 +123,25 @@ grep -q '^slot 9' "$SUBHURD_BASE/demo/config" && grep -q '^mux eth0m/9' "$SUBHUR
   && [ -d "$SUBHURD_BASE/.slots/9" ] && [ ! -d "$SUBHURD_BASE/.slots/1" ] \
   && echo "ok: config slot move claims/releases" || { echo "FAIL: config slot move"; FAILURES=$((FAILURES+1)); }
 expect_rc 2 "config bad slot 5" bash "$ROOT/subhurd-config" demo slot=5
+# Slot range tracks SUBHURD_MAXSLOTS (default 63): 64 refused by
+# default, allowed when the pool is raised.
+expect_rc 2 "config slot 64 refused at default pool" bash "$ROOT/subhurd-config" demo slot=64
+SUBHURD_MAXSLOTS=100 bash "$ROOT/subhurd-config" demo slot=64 >/dev/null \
+  && grep -q '^slot 64' "$SUBHURD_BASE/demo/config" \
+  && echo "ok: config slot 64 allowed at raised pool" || { echo "FAIL: config raised-pool slot"; FAILURES=$((FAILURES+1)); }
+bash "$ROOT/subhurd-config" demo slot=9 >/dev/null
+# claim-slot ceiling: 246 refused (245 = gate MAX_SLOTS).
+expect_rc 2 "claim-slot refuses MAXSLOTS 246" env SUBHURD_MAXSLOTS=246 bash "$ROOT/subhurd-claim-slot"
+# start on missing/incomplete records refuses before touching add.
+expect_rc 1 "start missing NAME" bash "$ROOT/subhurd-start" nosuch2
+mkdir -p "$SUBHURD_BASE/incomplete1"
+expect_rc 1 "start incomplete refuses" bash "$ROOT/subhurd-start" incomplete1
 expect_rc 2 "config unknown key" bash "$ROOT/subhurd-config" demo bogus=1
+bash "$ROOT/subhurd-config" demo layer-timeout=30 >/dev/null
+grep -q '^layer-timeout 30' "$SUBHURD_BASE/demo/config" && echo "ok: config layer-timeout edit (appends line)" || { echo "FAIL: config layer-timeout"; FAILURES=$((FAILURES+1)); }
+bash "$ROOT/subhurd-config" demo layer-timeout=45 >/dev/null
+grep -q '^layer-timeout 45' "$SUBHURD_BASE/demo/config" && echo "ok: config layer-timeout rewrite" || { echo "FAIL: config layer-timeout rewrite"; FAILURES=$((FAILURES+1)); }
+expect_rc 2 "config bad layer-timeout" bash "$ROOT/subhurd-config" demo layer-timeout=-1
 # running config refused
 echo $$ > "$SUBHURD_BASE/demo/pids/boot"
 expect_rc 1 "config refuses running" bash "$ROOT/subhurd-config" demo port=2211
@@ -223,11 +242,11 @@ grep -q 'eth-multiplexer --interface=/dev/eth0' "$ROOT/hooks/runsystem.sh" \
   && echo "ok: parent mux in hook" || { echo "FAIL: parent mux missing from hook"; FAILURES=$((FAILURES+1)); }
 grep -q 'dev/eth0m/\$SLOT' "$ROOT/subhurd-boot" \
   && echo "ok: nested -f binds parent vdev" || { echo "FAIL: nested -f binding missing"; FAILURES=$((FAILURES+1)); }
-# Depth-2 + top-level reachability: depth cap 3 (not stopped at 1),
+# Depth-2 + top-level reachability: depth cap 4 (not stopped at 1),
 # per-child relay splices chained through ancestors, uniform splice
 # already-running fast path for nested records.
-grep -q 'PDEPTH0 + 1.*-le 3' "$ROOT/subhurd-add" \
-  && echo "ok: depth cap 3 in add" || { echo "FAIL: depth cap missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'PDEPTH0 + 1.*-le 4' "$ROOT/subhurd-add" \
+  && echo "ok: depth cap 4 in add" || { echo "FAIL: depth cap missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'RPORT=\$((3200 + SLOT))' "$ROOT/subhurd-add" \
   && echo "ok: per-child relay port in add" || { echo "FAIL: relay port missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'RELAY_OK' "$ROOT/subhurd-add" \
@@ -302,6 +321,74 @@ case "$out" in *"parent nestedkid depth 2"*) echo "ok: status shows depth-2 pare
 out=$(bash "$ROOT/subhurd-list")
 case "$out" in *grandkid*nestedkid*) echo "ok: list shows depth-2 parent";; *) echo "FAIL: list depth2: $out"; FAILURES=$((FAILURES+1));; esac
 
+# --- depth cap + eph-parent ban (behavioral, temp BASE) -------------------
+# Depth 3 parent -> depth 4 child is ALLOWED (cap 4); a depth-4
+# parent -> depth 5 child is refused.  Fixtures only need config
+# files: the cap and eph checks run before any boot/ssh.
+mkdir -p "$SUBHURD_BASE/deep3" "$SUBHURD_BASE/deep4"
+printf 'name deep3\nslot 13\nip 10.0.5.23\nport 2213\nmode persistent\ncreated 1\nparent grandkid\ndepth 3\ngateway 10.0.5.2\n' \
+  > "$SUBHURD_BASE/deep3/config"
+printf 'name deep4\nslot 14\nip 10.0.6.24\nport 2214\nmode persistent\ncreated 1\nparent deep3\ndepth 4\ngateway 10.0.6.2\n' \
+  > "$SUBHURD_BASE/deep4/config"
+# depth 5 under depth-4 parent: refused by the cap (before boot).
+expect_rc 1 "add refuses depth 5" bash "$ROOT/subhurd-add" toodeep --parent deep4
+# eph parent: refused before config/boot checks.
+mkdir -p "$SUBHURD_BASE/eph-par"
+printf 'name eph-par\nslot 15\nip 10.0.2.25\nport 2215\nmode ephemeral\ncreated 1\n' \
+  > "$SUBHURD_BASE/eph-par/config"
+out=$(bash "$ROOT/subhurd-add" ephkid --parent eph-par 2>&1); rc=$?
+if [ $rc -eq 1 ] && case "$out" in *persistent*) true;; *) false;; esac; then
+  echo "ok: add refuses eph parent"
+else
+  echo "FAIL: add eph parent (rc=$rc): $out"; FAILURES=$((FAILURES+1))
+fi
+# depth 3 under depth-2 parent passes the cap (fails later, at boot
+# prep, on a host fixture with no parent ssh -- any failure past the
+# cap check proves the cap let it through; assert it is NOT the cap
+# message).
+out=$(bash "$ROOT/subhurd-add" deepkid --parent grandkid 2>&1); rc=$?
+case "$out" in
+  *"exceeds the supported nesting depth"*) echo "FAIL: depth-3 child wrongly cap-refused: $out"; FAILURES=$((FAILURES+1)) ;;
+  *) echo "ok: depth-3 child passes cap (fails later on fixture: rc=$rc)" ;;
+esac
+
+# --- gc residue retry (behavioral) -----------------------------------------
+# An orphan upper whose proc-like dir cannot be unlinked on the
+# first rm (simulated by a stub rm that fails once) must be
+# goaway-retried by remove_tree's second pass.  The stub rm fails
+# the first -rf of the orphan path only; the retry rm (no -rf
+# difference visible) succeeds because the stub counts calls.
+mkdir -p "$STORE/upper/resid1/proc"
+echo x > "$STORE/upper/resid1/proc/f"
+mkdir -p "$T/rmstub"
+cat > "$T/rmstub/rm" <<'STUB'
+#!/bin/sh
+# Fail the first rm -rf of any path containing resid1; count in a file.
+case "$*" in *resid1*)
+  n=$(cat "$T_RM_COUNT" 2>/dev/null || echo 0)
+  n=$((n + 1)); echo "$n" > "$T_RM_COUNT"
+  [ "$n" -le 1 ] && exit 1
+  ;;
+esac
+exec /bin/rm "$@"
+STUB
+chmod +x "$T/rmstub/rm"
+export T_RM_COUNT="$T/rm.count"; rm -f "$T_RM_COUNT"
+PATH="$T/rmstub:$PATH" bash "$ROOT/subhurd-gc" >/dev/null 2>&1
+[ ! -e "$STORE/upper/resid1" ] \
+  && echo "ok: gc retries residue removal" || { echo "FAIL: gc residue retry"; FAILURES=$((FAILURES+1)); }
+[ "$(cat "$T_RM_COUNT" 2>/dev/null)" -ge 2 ] \
+  && echo "ok: gc second rm attempted" || { echo "FAIL: gc second rm (count=$(cat "$T_RM_COUNT" 2>/dev/null))"; FAILURES=$((FAILURES+1)); }
+# Whitespace-named dir in the residue sweep: the find/read walk
+# must survive a space (print0 discipline, as in diff/export).
+mkdir -p "$STORE/upper/resid2/has space"
+echo x > "$STORE/upper/resid2/has space/f"
+rm -f "$T_RM_COUNT"
+sed -i 's/resid1/resid2/' "$T/rmstub/rm"
+PATH="$T/rmstub:$PATH" bash "$ROOT/subhurd-gc" >/dev/null 2>&1
+[ ! -e "$STORE/upper/resid2" ] \
+  && echo "ok: gc sweep survives whitespace names" || { echo "FAIL: gc whitespace sweep"; FAILURES=$((FAILURES+1)); }
+
 # --- logs/console ------------------------------------------------------------
 mkdir -p "$T/mnt/demo/var/log"
 printf 'boot line\n' > "$SUBHURD_BASE/demo/console.log"
@@ -313,6 +400,133 @@ case "$out" in *"hook line"*boot\ line*) echo "FAIL: logs child-only leaked top"
 out=$(bash "$ROOT/subhurd-console" demo --no-follow -n 5)
 case "$out" in *"boot line"*) echo "ok: console attaches log";; *) echo "FAIL: console: $out"; FAILURES=$((FAILURES+1));; esac
 expect_rc 1 "console missing subhurd" bash "$ROOT/subhurd-console" nosuch
+
+# --- diff/export/apply -----------------------------------------------------
+# Fixture: demo's upper carries a file, a same-layer marker pair
+# (victim hidden beside .wh.victim), an opaque dir, and a deep path.
+# showtrans/settrans are Hurd tools absent on the host: stub them so
+# the whiteout record is a plain file named in a sidecar.  The stub
+# showtrans prints the chrdev record exactly when the sidecar says
+# the node is a whiteout; the stub settrans creates the sidecar.
+mkdir -p "$T/stubbin"
+# The stub sidecar is keyed by the FULL upper-relative path
+# (<uppername>/<rel>), so showtrans on demo's etc/gonefile and
+# settrans on fork1's etc/gonefile are independent records.
+cat > "$T/stubbin/showtrans" <<'EOS'
+#!/bin/sh
+rel=${1#"$SUBHURD_UPPER_STORE"/upper/}
+if [ -f "$SUBHURD_STUB_WH/$rel" ]; then
+  printf '/hurd/chrdev\0%s\0%s' 0 0
+else
+  exit 1
+fi
+EOS
+cat > "$T/stubbin/settrans" <<'EOS'
+#!/bin/sh
+# settrans -c NODE /hurd/chrdev 0 0  -> plant the whiteout sidecar.
+shift
+node=$1
+rel=${node#"$SUBHURD_UPPER_STORE"/upper/}
+mkdir -p "$(dirname "$SUBHURD_STUB_WH/$rel")"
+: > "$SUBHURD_STUB_WH/$rel"
+EOS
+chmod +x "$T/stubbin/showtrans" "$T/stubbin/settrans"
+export SUBHURD_STUB_WH=$T/wh
+mkdir -p "$SUBHURD_STUB_WH"
+mkdir -p "$STORE/upper/demo/var/log" "$STORE/upper/demo/opaquedir" "$STORE/upper/demo/etc"
+echo deep-data > "$STORE/upper/demo/var/log/deep.log"
+echo secret > "$STORE/upper/demo/etc/victim"
+echo hidden-sibling > "$STORE/upper/demo/etc/.wh.victim"
+echo inner > "$STORE/upper/demo/opaquedir/inner"
+: > "$STORE/upper/demo/opaquedir/.wh..wh..opq"
+ln -s /etc/hostname "$STORE/upper/demo/etc/linkname"
+# A real whiteout node (deleted path), via the stub sidecar.
+echo gone > "$STORE/upper/demo/etc/gonefile"
+mkdir -p "$SUBHURD_STUB_WH/demo/etc"; : > "$SUBHURD_STUB_WH/demo/etc/gonefile"
+
+export PATH="$T/stubbin:$PATH"
+echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
+EXP=$T/demo-export.tar
+if bash "$ROOT/subhurd-export" demo "$EXP" >/dev/null 2>&1; then
+  echo "ok: export succeeds"
+else
+  echo "FAIL: export rc"; FAILURES=$((FAILURES+1))
+fi
+if tar -tf "$EXP" >/dev/null 2>&1; then
+  echo "ok: export is a readable tar"
+  tar -tf "$EXP" | grep -q 'etc/victim' && echo "FAIL: same-layer victim exported (must be hidden)" && FAILURES=$((FAILURES+1)) || echo "ok: same-layer victim hidden in export"
+  tar -tf "$EXP" | grep -q 'etc/gonefile' && echo "FAIL: whiteout path archived" && FAILURES=$((FAILURES+1)) || echo "ok: whiteout path not archived"
+  tar -xOf "$EXP" ./.deleted 2>/dev/null | grep -qx 'etc/victim' && echo "ok: victim listed in .deleted" || { echo "FAIL: victim not in .deleted"; FAILURES=$((FAILURES+1)); }
+  tar -xOf "$EXP" ./.deleted 2>/dev/null | grep -qx 'etc/gonefile' && echo "ok: whiteout listed in .deleted" || { echo "FAIL: gonefile not in .deleted"; FAILURES=$((FAILURES+1)); }
+  tar -xOf "$EXP" ./.deleted 2>/dev/null | grep -qx 'opaquedir/' && echo "ok: opaque dir listed" || { echo "FAIL: opaque not listed"; FAILURES=$((FAILURES+1)); }
+  tar -tf "$EXP" | grep -q 'var/log/deep.log' && echo "ok: deep file exported" || { echo "FAIL: deep file missing"; FAILURES=$((FAILURES+1)); }
+else
+  echo "FAIL: export tar unreadable"; FAILURES=$((FAILURES+1))
+fi
+
+# Apply to a fresh stopped target (fork2, cloned from the snapshot
+# earlier: its upper is replaced entry-wise by the replay).
+bash "$ROOT/subhurd-apply" fork2 "$EXP" >/dev/null 2>&1; rc=$?
+if [ $rc -eq 0 ]; then echo "ok: apply succeeds"; else echo "FAIL: apply rc=$rc"; FAILURES=$((FAILURES+1)); fi
+grep -q deep-data "$STORE/upper/fork2/var/log/deep.log" 2>/dev/null && echo "ok: applied deep file" || { echo "FAIL: applied deep file missing"; FAILURES=$((FAILURES+1)); }
+[ -f "$STORE/upper/fork2/opaquedir/.wh..wh..opq" ] && echo "ok: opaque marker seeded" || { echo "FAIL: opaque marker missing"; FAILURES=$((FAILURES+1)); }
+# The stub sidecar is keyed <uppername>/<rel>: fork2's victim and
+# gonefile whiteouts must exist as records, never as copied files.
+[ -f "$SUBHURD_STUB_WH/fork2/etc/victim" ] && echo "ok: victim whiteout seeded" || { echo "FAIL: victim whiteout not seeded"; FAILURES=$((FAILURES+1)); }
+[ -f "$SUBHURD_STUB_WH/fork2/etc/gonefile" ] && echo "ok: whiteout seeded (settrans stub)" || { echo "FAIL: whiteout not seeded"; FAILURES=$((FAILURES+1)); }
+[ -L "$STORE/upper/fork2/etc/linkname" ] && echo "ok: symlink replayed" || { echo "FAIL: symlink not replayed"; FAILURES=$((FAILURES+1)); }
+
+# diff tree apply (DIR form, no tar).
+bash "$ROOT/subhurd-diff" demo "$T/difftree" >/dev/null 2>&1
+if [ -f "$T/difftree/.deleted" ] && grep -qx 'etc/victim' "$T/difftree/.deleted"; then
+  echo "ok: diff lists same-layer victim"
+else
+  echo "FAIL: diff .deleted victim"; FAILURES=$((FAILURES+1))
+fi
+bash "$ROOT/subhurd-apply" fork2 "$T/difftree" >/dev/null 2>&1; rc=$?
+if [ $rc -eq 0 ] && grep -q deep-data "$STORE/upper/fork2/var/log/deep.log" 2>/dev/null; then
+  echo "ok: apply from diff tree"
+else
+  echo "FAIL: apply from diff tree rc=$rc"; FAILURES=$((FAILURES+1))
+fi
+
+# Running target refused.
+mkdir -p "$SUBHURD_BASE/fork2/pids"
+echo $$ > "$SUBHURD_BASE/fork2/pids/boot"
+expect_rc 1 "apply refuses running" bash "$ROOT/subhurd-apply" fork2 "$EXP"
+echo 999999 > "$SUBHURD_BASE/fork2/pids/boot"
+
+# Crafted archives refused before writing: absolute path, .. path,
+# and a .wh.* file member.
+mkdir -p "$T/evil" && echo pwned > "$T/evil/payload"
+( cd "$T/evil" && tar -cf "$T/evil.tar" payload )
+python3 - "$T/evil.tar" <<'PYEOF'
+import sys, tarfile
+path = sys.argv[1]
+# Append an absolute-path member.
+import io
+data = b"pwned\n"
+info = tarfile.TarInfo("/etc/pwned")
+info.size = len(data)
+with tarfile.open(path, "a") as tf:
+    tf.addfile(info, io.BytesIO(data))
+# Append a .. member.
+info = tarfile.TarInfo("../escape")
+info.size = len(data)
+with tarfile.open(path, "a") as tf:
+    tf.addfile(info, io.BytesIO(data))
+# Append a .wh.* file member.
+info = tarfile.TarInfo("etc/.wh.evil")
+info.size = len(data)
+with tarfile.open(path, "a") as tf:
+    tf.addfile(info, io.BytesIO(data))
+PYEOF
+expect_rc 1 "apply refuses crafted tar" bash "$ROOT/subhurd-apply" fork2 "$T/evil.tar"
+[ ! -e "$STORE/upper/fork2/etc/pwned" ] && [ ! -e "$T/escape" ] \
+  && echo "ok: crafted tar wrote nothing" || { echo "FAIL: crafted tar escaped"; FAILURES=$((FAILURES+1)); }
+# Bad .deleted line refused.
+mkdir -p "$T/baddeleted" && printf '../escape\n' > "$T/baddeleted/.deleted"
+expect_rc 1 "apply refuses bad .deleted" bash "$ROOT/subhurd-apply" fork2 "$T/baddeleted"
 
 if [ $FAILURES -ne 0 ]; then
   echo "FAIL ($FAILURES failures)"

@@ -44,6 +44,53 @@ pid_live () { # pidfile
   [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null
 }
 
+# Remove PATHS, goaway-ing any live translator nodes first.  An
+# upper left by a wedged/died boot can hold an active translator
+# (e.g. upper/<name>/proc) whose node refuses unlink with
+# "Device or resource busy" / "Operation not permitted" (both
+# measured live, fifo/procfs); plain rm -rf then leaves residue
+# (observed live after guest restarts).  settrans -g each
+# remaining node, then retry once.  Measured live (6262): a
+# DEAD translator's node is a plain dir (rm succeeds, no goaway
+# needed) and showtrans prints nothing for it; a LIVE
+# translator's node hides its contents from find (find lists the
+# mount dir itself only), and showtrans prints nothing for
+# active-only translators either -- so the probe cannot gate on
+# the record.  Instead: goaway EVERY remaining dir, deepest
+# first (a goaway on a plain dir fails harmlessly; a parent
+# goaway'd first would take the children's paths with it -- find
+# -depth post-order).  Every path here is swept garbage by
+# construction, so a stray goaway can only hit the sweep set.
+# Residue that survives is reported, never fatal: gc is a
+# sweeper, not a deleter of record.
+remove_tree () { # path...
+  rm -rf "$@" 2>/dev/null
+  for p in "$@"; do
+    [ -e "$p" ] || continue
+    # Deepest first (-depth post-order, not string reverse: a
+    # long sibling name must not outrank a deeper path).
+    # -print0 + read -d '' so names with spaces survive, matching
+    # subhurd-diff/export's walk.  A wedged translator can make
+    # find itself hang descending; collect bounded first, then
+    # goaway: a timeout on the piped find alone leaves the reader
+    # blocked on the pipe forever (measured guest-side), and a
+    # partial list still goaways what was enumerated.
+    _dirs=$(mktemp "${TMPDIR:-/tmp}/subhurd-gc.XXXXXX") || _dirs=
+    if [ -n "$_dirs" ]; then
+      timeout 60 find "$p" -depth -type d -print0 2>/dev/null > "$_dirs" || true
+      while IFS= read -r -d '' d; do
+        timeout 10 settrans -g "$d" >/dev/null 2>&1 || true
+      done < "$_dirs"
+      rm -f "$_dirs"
+    fi
+    unset _dirs
+    # Test the path, not rm's exit code (rm can remove the tree
+    # yet exit nonzero on a vanished entry, as in subhurd-del).
+    rm -rf "$p" 2>/dev/null
+    [ -e "$p" ] && echo "gc: warning: residue remains at $p (live translator?); run 'subhurd-gc' again after it exits" >&2 || true
+  done
+}
+
 # 1. Orphaned ephemerals.
 for d in "$BASE"/eph-*/; do
   [ -d "$d" ] || continue
@@ -56,7 +103,7 @@ for d in "$BASE"/eph-*/; do
   else
     echo "removing orphaned ephemeral $name"
     "$BASE/bin/subhurd-teardown" "$name" 2>/dev/null || true
-    rm -rf "$d" "$STORE/upper/$name" "$STORE/work/$name"
+    remove_tree "$d" "$STORE/upper/$name" "$STORE/work/$name"
   fi
 done
 
@@ -69,7 +116,7 @@ for u in "$STORE"/upper/*/; do
     echo "would remove orphaned upper $name ($(du -sk "$u" 2>/dev/null | cut -f1) KiB)"
   else
     echo "removing orphaned upper $name"
-    rm -rf "$u" "$STORE/work/$name"
+    remove_tree "$u" "$STORE/work/$name"
   fi
 done
 
@@ -92,6 +139,25 @@ for sdir in "$BASE"/.slots/*/; do
   else
     echo "releasing unclaimed slot $s"
     rmdir "$sdir" 2>/dev/null || true
+  fi
+done
+
+# Report (never delete) over-quota persistent subhurds: the upper
+# has outgrown its recorded cap and growth fails EDQUOT until space
+# is freed or the quota is raised (subhurd-config NAME quota=...).
+for d in "$BASE"/*/; do
+  [ -f "$d/config" ] || continue
+  name=$(basename "$d")
+  case "$name" in
+    eph-*|bin) continue ;;
+  esac
+  quota=$(awk '/^quota /{print $2}' "$d/config" 2>/dev/null)
+  case "$quota" in ''|*[!0-9]*) quota=0 ;; esac
+  [ "$quota" -gt 0 ] 2>/dev/null || continue
+  kib=$(du -sk "$STORE/upper/$name" 2>/dev/null | cut -f1)
+  case "$kib" in ''|*[!0-9]*) kib=0 ;; esac
+  if [ "$kib" -gt "$quota" ] 2>/dev/null; then
+    echo "over-quota $name: upper $kib KiB > quota $quota KiB (reported only; free space or 'subhurd-config $name quota=...')"
   fi
 done
 

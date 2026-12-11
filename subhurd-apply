@@ -1,0 +1,302 @@
+#!/bin/bash
+# subhurd-apply NAME FILE|DIR: replay a subhurd-export archive (or a
+# subhurd-diff modified tree) into NAME's upper.
+#
+# FILE is a tar from subhurd-export (or a plain tree dir from
+# subhurd-diff).  Every entry lands at its archive-relative path in
+# $SUBHURD_UPPER_STORE/upper/<NAME>: files, dirs, symlinks, fifos and
+# devices keep their modes/ownership, and paths listed in the tree's
+# .deleted manifest become whiteouts (chrdev 0:0 passive records:
+# they hide the lower name without the file existing in the upper).
+# Opaque-directory entries in .deleted (trailing '/') seed the
+# .wh..wh..opq marker instead.
+#
+# NAME must be stopped (the overlay's pager cache and the upper on
+# disk must agree; a live upper changed behind the mount is
+# undefined, exactly as writing an upper directly is).  The target
+# upper is created fresh if NAME has never booted, so an apply to a
+# never-booted NAME is how a new subhurd's state is seeded.
+#
+# Replay merges into the existing upper (entries replace same-path
+# state; unlisted upper entries survive) and is not atomic: a copy
+# failure mid-replay leaves a partial upper.  Stop NAME, fix the
+# cause, and re-apply (replay is idempotent) or subhurd-del and
+# re-apply from scratch.  Nothing is pushed back to a snapshot:
+# subhurd-snapshot the target afterwards if you want a record.
+#
+# Safety: a tar is extracted by a validating python3 extractor (see
+# below), never by tar straight into the upper.  Absolute paths,
+# ".." components, non-directory .wh.* names (the overlay owns that
+# namespace; exports never carry one) and paths through a symlink
+# ancestor are refused before anything is written, so a crafted
+# archive cannot escape the upper.  A directory named .wh.* is
+# ordinary (the overlay treats it so) and replays as a directory.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-apply NAME FILE|DIR
+Replay a subhurd-export tar (or subhurd-diff tree DIR) into NAME's
+stopped upper.  .deleted entries become whiteouts; opaque dirs
+seed .wh..wh..opq.  Absolute paths, .. components, .wh.* files and
+symlink escapes are refused before anything is written.
+EOF
+}
+
+valid_name () {
+  case "$1" in
+    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+NAME=${1:-}
+SRC=${2:-}
+[ -n "$NAME" ] && [ -n "$SRC" ] || { usage >&2; exit 2; }
+[ $# -eq 2 ] || { usage >&2; exit 2; }
+valid_name "$NAME" || { echo "subhurd-apply: bad NAME: $NAME" >&2; exit 2; }
+case "$NAME" in
+  eph-*) echo "subhurd-apply: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
+esac
+DIR=$BASE/$NAME
+UPPER=$STORE/upper/$NAME
+
+[ -d "$DIR" ] || { echo "subhurd-apply: no such subhurd $NAME" >&2; exit 1; }
+[ -f "$DIR/config" ] || { echo "subhurd-apply: $NAME has no config" >&2; exit 1; }
+
+# Refuse a live boot: writing the upper behind a mounted overlay
+# is the undefined-behavior case overlayfs documents.
+if [ -f "$DIR/pids/boot" ] && kill -0 "$(cat "$DIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
+  echo "subhurd-apply: $NAME is running; stop it first (subhurd-stop $NAME)" >&2
+  exit 1
+fi
+
+# --- resolve SRC to a tree dir ------------------------------------
+# A tar is extracted to a staging tree first (never straight into
+# the upper: the paths are validated while extracting, and a
+# failure leaves the upper untouched).  A directory SRC is a diff
+# tree, used as-is.
+STAGE=
+cleanup_stage () { [ -n "$STAGE" ] && rm -rf "$STAGE" || true; }
+trap cleanup_stage EXIT
+TREE=
+if [ -d "$SRC" ]; then
+  TREE=$SRC
+elif [ -f "$SRC" ]; then
+  command -v python3 >/dev/null 2>&1 || {
+    echo "subhurd-apply: python3 is required but not found in PATH" >&2
+    exit 1
+  }
+  STAGE=$(mktemp -d) || exit 1
+  TREE=$STAGE/tree
+  mkdir -p "$TREE" || exit 1
+  # Validating extractor: member names are checked (no absolute
+  # paths, no ".." components, no non-directory .wh.* entry) and no
+  # entry is ever written through a symlink ancestor in the staging
+  # tree, so an archive cannot escape $TREE during extraction the
+  # way a bare "tar -xf" of a crafted archive could.  Directory
+  # modes are applied last (deepest first): a read-only directory
+  # mode must not block writing its own children.  Hard-link
+  # members link to the already-extracted target, itself validated.
+  python3 - "$SRC" "$TREE" <<'PYEOF' || { echo "subhurd-apply: cannot safely extract $SRC" >&2; exit 1; }
+import os, sys, tarfile
+src, dest = sys.argv[1], sys.argv[2]
+def die(msg):
+    print("subhurd-apply: unsafe archive: %s" % msg, file=sys.stderr)
+    sys.exit(1)
+dirmodes = []
+with tarfile.open(src) as tf:
+    for m in tf.getmembers():
+        if m.name.startswith("/"):
+            die("absolute path %r" % m.name)
+        clean = []
+        for p in m.name.split("/"):
+            if p in ("", "."):
+                continue
+            if p == "..":
+                die("'..' component in %r" % m.name)
+            clean.append(p)
+        if not clean:
+            continue
+        if not m.isdir() and clean[-1].startswith(".wh."):
+            die(".wh.* entry %r" % m.name)
+        target = os.path.join(dest, *clean)
+        anc = dest
+        for p in clean[:-1]:
+            anc = os.path.join(anc, p)
+            if os.path.islink(anc):
+                die("entry %r traverses a symlink" % m.name)
+            if os.path.lexists(anc) and not os.path.isdir(anc):
+                die("entry %r traverses a non-directory" % m.name)
+        parent = os.path.dirname(target) or dest
+        os.makedirs(parent, exist_ok=True)
+        if m.isdir():
+            os.makedirs(target, exist_ok=True)
+            try: os.chmod(target, 0o700)
+            except OSError: pass
+            dirmodes.append((target, m.mode & 0o7777))
+        elif m.isreg():
+            data = tf.extractfile(m).read()
+            if os.path.lexists(target):
+                os.unlink(target)
+            with open(target, "wb") as f:
+                f.write(data)
+            try: os.chmod(target, m.mode & 0o7777)
+            except OSError: pass
+        elif m.issym():
+            if os.path.lexists(target):
+                os.unlink(target)
+            os.symlink(m.linkname, target)
+        elif m.islnk():
+            lp = [p for p in m.linkname.split("/") if p not in ("", ".")]
+            if not lp or ".." in lp or m.linkname.startswith("/"):
+                die("hard link %r escapes the tree" % m.linkname)
+            ltarget = os.path.join(dest, *lp)
+            if not os.path.lexists(ltarget):
+                die("hard link %r not extracted yet" % m.linkname)
+            if os.path.lexists(target):
+                os.unlink(target)
+            os.link(ltarget, target)
+        elif m.isfifo():
+            if os.path.lexists(target):
+                os.unlink(target)
+            os.mkfifo(target, m.mode & 0o7777)
+        elif m.isdev():
+            if os.path.lexists(target):
+                os.unlink(target)
+            # m.type is bytes on current tarfile (str on older);
+            # CHRTYPE is '3', BLKTYPE '4'.
+            is_chr = m.type in (b"3", "3")
+            kind = 0o20000 if is_chr else 0o60000  # chr / blk
+            os.mknod(target, kind | (m.mode & 0o7777),
+                     os.makedev(m.devmajor, m.devminor))
+        else:
+            die("unsupported entry type %r for %r" % (m.type, m.name))
+for path, mode in sorted(dirmodes, key=lambda t: -t[0].count(os.sep)):
+    try: os.chmod(path, mode)
+    except OSError: pass
+PYEOF
+else
+  echo "subhurd-apply: no such file or directory: $SRC" >&2
+  exit 1
+fi
+
+# --- validate the tree before touching the upper -------------------
+# bad_path REL: true (unsafe) if REL is absolute, has an empty, "."
+# or ".." component, or ends in a .wh.* name.  A .wh.* DIRECTORY
+# component is ordinary and passes; only the final component is
+# checked for the marker namespace.
+bad_path () {
+  case "$1" in
+    /*|'') return 0 ;;
+  esac
+  _p=$1
+  while [ -n "$_p" ]; do
+    _c=${_p%%/*}
+    case "$_p" in */*) _rest=${_p#*/} ;; *) _rest= ;; esac
+    case "$_c" in
+      ''|.|..) return 0 ;;
+      .wh.*) [ -z "$_rest" ] && return 0 ;;
+    esac
+    _p=$_rest
+  done
+  return 1
+}
+# Pre-validate every tree entry and every .deleted line, and refuse
+# any path whose ancestors in the target upper are symlinks or
+# translator nodes (cp through them would escape the upper).
+find "$TREE" -mindepth 1 -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  rel=${f#"$TREE"/}
+  if bad_path "$rel"; then
+    echo "subhurd-apply: unsafe path in archive: $rel" >&2
+    exit 1
+  fi
+  anc=$UPPER
+  rest=$rel
+  while case "$rest" in */*) true ;; *) false ;; esac; do
+    comp=${rest%%/*}
+    anc=$anc/$comp
+    if [ -L "$anc" ] || [ -n "$(showtrans "$anc" 2>/dev/null || true)" ]; then
+      echo "subhurd-apply: $rel traverses a symlink/translator in the target upper" >&2
+      exit 1
+    fi
+    rest=${rest#*/}
+  done
+done || exit 1
+if [ -f "$TREE/.deleted" ]; then
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    d=${line%/}
+    if bad_path "$d"; then
+      echo "subhurd-apply: unsafe .deleted entry: $line" >&2
+      exit 1
+    fi
+  done < "$TREE/.deleted"
+fi
+
+mkdir -p "$UPPER" || exit 1
+
+# --- replay ---------------------------------------------------------
+# .deleted entries first (whiteouts / opaque markers), then files:
+# a whiteout under a directory the archive also populates must not
+# hide the populated contents (creating the files after keeps the
+# end state either way, and mirrors how the overlay applies a
+# create over a removed name in one step).
+NDEL=0
+if [ -f "$TREE/.deleted" ]; then
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      */)
+        # Opaque directory: the directory itself is extracted (it
+        # is in the tree); seed its marker so lower contents stay
+        # hidden.
+        d=${line%/}
+        mkdir -p "$UPPER/$d" || exit 1
+        : > "$UPPER/$d/.wh..wh..opq"
+        ;;
+      *)
+        # Whiteout: a passive chrdev 0:0 record at the path.  An
+        # existing upper entry at the path is removed first
+        # (replay replaces, it does not merge onto stale state).
+        # Without the record the node would read as a plain empty
+        # file, so a failed settrans is fatal, not a warning.
+        mkdir -p "$UPPER/$(dirname "$line")" || exit 1
+        rm -rf "$UPPER/$line" 2>/dev/null || true
+        : > "$UPPER/$line"
+        settrans -c "$UPPER/$line" /hurd/chrdev 0 0 || {
+          echo "subhurd-apply: cannot seed whiteout at $line (settrans failed)" >&2
+          exit 1
+        }
+        ;;
+    esac
+    NDEL=$((NDEL + 1))
+  done < "$TREE/.deleted"
+fi
+
+# Files: cp -a per entry (dirs mkdir-only: cp -a on a pre-created
+# dir nests the copy inside itself, the bug snapshot/clone avoid).
+# Same-path state of the wrong type is removed first, never
+# followed: an existing symlink or whiteout at the destination
+# must not become a cp -a traversal.
+find "$TREE" -mindepth 1 -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  rel=${f#"$TREE"/}
+  [ "$rel" = .deleted ] && continue
+  if [ -d "$f" ] && [ ! -L "$f" ]; then
+    if [ -L "$UPPER/$rel" ] || { [ -e "$UPPER/$rel" ] && [ ! -d "$UPPER/$rel" ]; }; then
+      rm -rf "$UPPER/$rel" || exit 1
+    fi
+    mkdir -p "$UPPER/$rel" || exit 1
+  else
+    mkdir -p "$UPPER/$(dirname "$rel")" || exit 1
+    rm -rf "$UPPER/$rel" 2>/dev/null || true
+    cp -a "$f" "$UPPER/$rel" || exit 1
+  fi
+done || exit 1
+
+echo "applied $SRC to $NAME upper (deletions $NDEL replayed as whiteouts/opaque markers)"

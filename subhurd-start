@@ -31,6 +31,9 @@ case "$NAME" in
 esac
 DIR=$BASE/$NAME
 
+[ -d "$DIR" ] || { echo "subhurd-start: no such subhurd $NAME" >&2; exit 1; }
+[ -f "$DIR/config" ] || { echo "subhurd-start: $NAME has no config (incomplete create?); run subhurd-del $NAME to clean up" >&2; exit 1; }
+
 # subhurd-add clears the stopped marker itself would be ideal, but
 # add knows nothing about it; clear here so list/status stop
 # reporting `stopped` the moment a start is attempted.  On a failed

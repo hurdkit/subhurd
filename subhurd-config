@@ -16,8 +16,10 @@ BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 usage () {
   cat <<'EOF'
 usage: subhurd-config NAME [KEY=VALUE ...]
-Show NAME's config, or set KEY=VALUE pairs (slot, ip, port) on a
-stopped subhurd.  Example: subhurd-config demo port=2210
+Show NAME's config, or set KEY=VALUE pairs (slot, ip, port, quota, layer-timeout)
+on a stopped subhurd.  Example: subhurd-config demo port=2210 quota=1048576
+quota is the upper KiB cap (0 = unlimited; enforced by overlayfs).
+layer-timeout is the per-RPC layer bound in seconds (0 = none).
 EOF
 }
 
@@ -73,12 +75,20 @@ fi
 NEWSLOT=
 NEWIP=
 NEWPORT=
+NEWQUOTA=
+NEWLTIMEOUT=
 shift
 for kv in "$@"; do
   case "$kv" in
     slot=*) val=${kv#slot=}
-      case "$val" in ''|*[!0-9]*|5) echo "subhurd-config: bad slot (1..63, never 5): $val" >&2; exit 2 ;; esac
-      [ "$val" -ge 1 ] && [ "$val" -le 63 ] || { echo "subhurd-config: slot out of range: $val" >&2; exit 2; }
+      # Range must track SUBHURD_MAXSLOTS (default 63, ceiling 245
+      # as in subhurd-claim-slot/subhurd-gate): hardcoding 63 here
+      # silently refused legal slots on a larger pool.
+      _max=${SUBHURD_MAXSLOTS:-63}
+      case "$_max" in ''|*[!0-9]*) _max=63 ;; esac
+      [ "$_max" -ge 1 ] && [ "$_max" -le 245 ] || _max=63
+      case "$val" in ''|*[!0-9]*|5) echo "subhurd-config: bad slot (1..$_max, never 5): $val" >&2; exit 2 ;; esac
+      [ "$val" -ge 1 ] && [ "$val" -le "$_max" ] || { echo "subhurd-config: slot out of range (1..$_max): $val" >&2; exit 2; }
       NEWSLOT=$val ;;
     ip=*) val=${kv#ip=}
       case "$val" in ''|*[!0-9.]*) echo "subhurd-config: bad ip: $val" >&2; exit 2 ;; esac
@@ -86,7 +96,15 @@ for kv in "$@"; do
     port=*) val=${kv#port=}
       case "$val" in ''|*[!0-9]*) echo "subhurd-config: bad port: $val" >&2; exit 2 ;; esac
       NEWPORT=$val ;;
-    *) echo "subhurd-config: unknown key (slot, ip, port): $kv" >&2; exit 2 ;;
+    layer-timeout=*) val=${kv#layer-timeout=}
+      case "$val" in ''|*[!0-9]*) echo "subhurd-config: bad layer-timeout (seconds): $val" >&2; exit 2 ;; esac
+      case "$val" in ??????????*) echo "subhurd-config: layer-timeout too large (seconds): $val" >&2; exit 2 ;; esac
+      NEWLTIMEOUT=$val ;;
+    quota=*) val=${kv#quota=}
+      case "$val" in ''|*[!0-9]*) echo "subhurd-config: bad quota (KiB count): $val" >&2; exit 2 ;; esac
+      case "$val" in ????????????????*) echo "subhurd-config: quota too large (KiB): $val" >&2; exit 2 ;; esac
+      NEWQUOTA=$val ;;
+    *) echo "subhurd-config: unknown key (slot, ip, port, quota, layer-timeout): $kv" >&2; exit 2 ;;
   esac
 done
 
@@ -104,16 +122,26 @@ if [ -n "$NEWSLOT" ] && [ "$NEWSLOT" != "$OLDSLOT" ]; then
 fi
 
 # Rewrite only the named keys; every other line is verbatim.
-awk -v slot="$NEWSLOT" -v ip="$NEWIP" -v port="$NEWPORT" '
+awk -v slot="$NEWSLOT" -v ip="$NEWIP" -v port="$NEWPORT" -v quota="$NEWQUOTA" -v ltimeout="$NEWLTIMEOUT" '
   slot != "" && $1 == "slot" { $2 = slot }
   slot != "" && $1 == "mux"  { $2 = "eth0m/" slot }
   ip   != "" && $1 == "ip"   { $2 = ip }
   port != "" && $1 == "port" { $2 = port }
+  quota != "" && $1 == "quota" { $2 = quota }
+  ltimeout != "" && $1 == "layer-timeout" { $2 = ltimeout }
   { print }
 ' "$DIR/config" > "$DIR/config.tmp" || {
   [ -n "$NEEDCLAIM" ] && rmdir "$BASE/.slots/$NEEDCLAIM" 2>/dev/null || true
   exit 1
 }
+# Configs written before quota existed have no line to rewrite:
+# append one rather than silently dropping the edit.
+if [ -n "$NEWQUOTA" ] && ! grep -q '^quota ' "$DIR/config.tmp"; then
+  printf 'quota %s\n' "$NEWQUOTA" >> "$DIR/config.tmp"
+fi
+if [ -n "$NEWLTIMEOUT" ] && ! grep -q '^layer-timeout ' "$DIR/config.tmp"; then
+  printf 'layer-timeout %s\n' "$NEWLTIMEOUT" >> "$DIR/config.tmp"
+fi
 mv "$DIR/config.tmp" "$DIR/config"
 
 if [ -n "$NEEDCLAIM" ] && [ -n "${OLDSLOT:-}" ]; then
