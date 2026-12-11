@@ -235,7 +235,7 @@ grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/tools/subhurd-add" \
   && echo "ok: top-level IP derivation kept (depth 0 fabric)" || { echo "FAIL: top-level IP derivation missing"; FAILURES=$((FAILURES+1)); }
 ! grep -q 'ifconfig eth0:0' "$ROOT/tools/subhurd-add" "$ROOT/tools/subhurd-boot" \
   && echo "ok: no parent-pfinet aliasing (wedged parents observed)" || { echo "FAIL: parent aliasing reintroduced"; FAILURES=$((FAILURES+1)); }
-grep -q 'default_gateway' "$ROOT/src/subhurd-init.c" \
+grep -q 'default_gateway' "$ROOT/src/masks.c" \
   && echo "ok: gateway derived from /24 in init" || { echo "FAIL: gateway derivation missing"; FAILURES=$((FAILURES+1)); }
 grep -q -- '--interface=/dev/eth0m/0' "$ROOT/lib/runsystem.sh" \
   && echo "ok: dual-interface pfinet in hook" || { echo "FAIL: dual pfinet missing from hook"; FAILURES=$((FAILURES+1)); }
@@ -277,7 +277,7 @@ grep -q '/dev/tcp/127\.0\.0\.1/\$PORT' "$ROOT/tools/subhurd-status" \
   && echo "ok: add polls for banner, not bare connect" || { echo "FAIL: add banner poll missing"; FAILURES=$((FAILURES+1)); }
 grep -q -- '--lowerdir=' "$ROOT/tools/subhurd-boot" \
   && echo "ok: boot passes --lowerdir" || { echo "FAIL: boot lowerdir missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'span_start' "$ROOT/src/subhurd-init.c" \
+grep -q 'span_start' "$ROOT/src/hooks.c" \
   && echo "ok: hook span replacement in init" || { echo "FAIL: hook span replacement missing"; FAILURES=$((FAILURES+1)); }
 
 # --- nesting lifecycle guards (behavioral, temp BASE) -------------------

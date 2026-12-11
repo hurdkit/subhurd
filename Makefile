@@ -60,10 +60,27 @@ TEST_BINS = build/tests/test-init build/tests/test-init-helpers build/tests/test
 # -T device.  Regenerate after any subhurd-init or patch 0001/0002 change.
 BOOTSTRAP_IMG ?= build/subhurd-bootstrap.img
 
+# Module objects for the two multi-file tools.  subhurd-init splits
+# into main + md5/hooks/masks; subhurd-gate into main + gate-util/
+# gate-boot (shared config in gate-config.h).  The generic build/%
+# rule below covers the single-file tools (tcpsplice); the two
+# multi-file tools and overlay-mount get explicit rules.
+INIT_OBJS = build/subhurd-init.o build/md5.o build/hooks.o build/masks.o
+GATE_OBJS = build/subhurd-gate.o build/gate-util.o build/gate-boot.o
+INIT_SRCS = src/subhurd-init.c src/md5.c src/hooks.c src/masks.c
+INIT_HDRS = src/hooks.h src/masks.h src/md5.h
+GATE_SRCS = src/subhurd-gate.c src/gate-util.c src/gate-boot.c
+GATE_HDRS = src/gate-util.h src/gate-boot.h src/gate-config.h
+
 all: $(TOOL_BINS) boot $(BOOTSTRAP_IMG)
 
 build/%: src/%.c | build
 	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $<
+
+# Object rules carry -I gen so hooks.c finds the generated run_hook.h;
+# the include is harmless for the other modules.
+build/%.o: src/%.c $(INIT_HDRS) $(GATE_HDRS) $(GEN_HDR) | build
+	$(CC) $(CFLAGS) $(HFLAGS) -I gen -c -o $@ $<
 
 build/subhurd-overlay-mount: src/subhurd-overlay-mount.c | build
 	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lfshelp -lhurduser -lmachuser
@@ -80,12 +97,15 @@ $(GEN_HDR): lib/runsystem.sh gen_run_hook.py | gen
 	sh -n lib/runsystem.sh
 	python3 gen_run_hook.py lib/runsystem.sh $@
 
-build/subhurd-init: src/subhurd-init.c $(GEN_HDR) | build
-	$(CC) $(CFLAGS) $(HFLAGS) -I gen -o $@ src/subhurd-init.c -lhurduser -lmachuser
+build/subhurd-init: $(INIT_OBJS) | build
+	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $(INIT_OBJS) -lhurduser -lmachuser
+
+build/subhurd-gate: $(GATE_OBJS) | build
+	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $(GATE_OBJS)
 
 # (subhurd-overlay-mount rule is above with the other tools.)
 
-$(BOOTSTRAP_IMG): mkbootstrap.py src/subhurd-init.c lib/runsystem.sh patches/0001-boot-file-root-libdiskfs.patch patches/0002-startup-overlay-auth.patch $(GEN_HDR)
+$(BOOTSTRAP_IMG): mkbootstrap.py $(INIT_SRCS) $(INIT_HDRS) lib/runsystem.sh patches/0001-boot-file-root-libdiskfs.patch patches/0002-startup-overlay-auth.patch $(GEN_HDR)
 	@mkdir -p build
 	python3 mkbootstrap.py "$(HURDKIT_DIR)" "$(CURDIR)" $@
 
@@ -189,14 +209,16 @@ deb: all
 	@echo "=== gate: deb ==="
 	dpkg-deb --info $(DEB) | sed -n '1,8p'
 
-build/tests/test-init: src/subhurd-init.c tests/test-init.c $(GEN_HDR) | build/tests
-	$(HOSTCC) $(CFLAGS) $(HFLAGS) -I gen -o $@ tests/test-init.c
+# Host tests compile the production modules with HOSTCC directly
+# (the build/%.o objects above are cross objects and cannot link here).
+build/tests/test-init: tests/test-init.c src/md5.c src/hooks.c src/masks.c $(INIT_HDRS) $(GEN_HDR) | build/tests
+	$(HOSTCC) $(CFLAGS) $(HFLAGS) -I gen -o $@ tests/test-init.c src/md5.c src/hooks.c src/masks.c
 
-build/tests/test-init-helpers: src/subhurd-init.c tests/test-init-helpers.c $(GEN_HDR) | build/tests
-	$(HOSTCC) $(CFLAGS) $(HFLAGS) -I gen -o $@ tests/test-init-helpers.c
+build/tests/test-init-helpers: tests/test-init-helpers.c src/md5.c src/hooks.c src/masks.c $(INIT_HDRS) $(GEN_HDR) | build/tests
+	$(HOSTCC) $(CFLAGS) $(HFLAGS) -I gen -o $@ tests/test-init-helpers.c src/md5.c src/hooks.c src/masks.c
 
-build/tests/test-gate: src/subhurd-gate.c tests/test-gate.c | build/tests
-	$(HOSTCC) $(CFLAGS) $(HFLAGS) -o $@ tests/test-gate.c
+build/tests/test-gate: tests/test-gate.c src/gate-util.c src/gate-boot.c $(GATE_HDRS) | build/tests
+	$(HOSTCC) $(CFLAGS) $(HFLAGS) -o $@ tests/test-gate.c src/gate-util.c src/gate-boot.c
 
 build build/tests gen:
 	mkdir -p $@

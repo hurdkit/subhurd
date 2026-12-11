@@ -1,15 +1,14 @@
 /* Host test for subhurd-init's md5_hex plumbing (the mask list itself
-   writes /etc, so it is exercised in the VM, not here).  Including the
-   source with main renamed gives the test the production static
-   function; the reference is md5sum itself, so the in-process RFC 1321
-   implementation is pinned to coreutils on identical bytes.  */
+   writes /etc, so it is exercised in the VM, not here).  Links the
+   production md5/masks/hook objects; the reference is md5sum itself,
+   so the in-process RFC 1321 implementation is pinned to coreutils
+   on identical bytes.  */
 
 #include <stdio.h>
 #include <string.h>
 
-#define main subhurd_init_main
-#include "../src/subhurd-init.c"
-#undef main
+#include "../src/masks.h"
+#include "../src/md5.h"
 
 int
 main (void)

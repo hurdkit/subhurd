@@ -3,9 +3,8 @@
    behind cap enforcement.  A slip here mis-addresses a subhurd,
    hands out the top level's own slot, or miscounts cap and
    refuses/over-admits clients; pinning them on the host catches
-   that without a VM run.  Including the source with main renamed
-   gives the test the production statics (same trick as
-   test-init.c); filesystem state lives in a temp base dir. */
+   that without a VM run.  Links the production gate-util/gate-boot
+   objects; filesystem state lives in a temp base dir. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,9 +12,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define main subhurd_gate_main
-#include "../src/subhurd-gate.c"
-#undef main
+#include "../src/gate-boot.h"
+#include "../src/gate-config.h"
+#include "../src/gate-util.h"
 
 static int failures;
 
@@ -43,20 +42,7 @@ make_file (const char *path, const char *text)
   fclose (f);
 }
 
-static void
-mkdirs (const char *path)
-{
-  char tmp[512];
-  snprintf (tmp, sizeof tmp, "%s", path);
-  for (char *p = tmp + 1; *p; p++)
-    if (*p == '/')
-      {
-        *p = '\0';
-        mkdir (tmp, 0755);
-        *p = '/';
-      }
-  mkdir (tmp, 0755);
-}
+/* Fixture directories via the production mkdir_p. */
 
 int
 main (void)
@@ -79,17 +65,16 @@ main (void)
       printf ("FAIL: mkdtemp unavailable\n");
       return 1;
     }
-  base_dir = base;
-  max_slots = 8;
+  struct gate_config cfg = { .base_dir = base, .max_slots = 8 };
   char slotsdir[512];
   snprintf (slotsdir, sizeof slotsdir, "%s/.slots", base);
-  mkdirs (slotsdir);
+  mkdir_p (slotsdir);
 
   int claimed[16];
   int n = 0;
   for (int i = 0; i < 16; i++)
     {
-      int s = claim_slot ();
+      int s = claim_slot (&cfg);
       if (s < 0)
         break;
       claimed[n++] = s;
@@ -103,7 +88,7 @@ main (void)
       for (int j = i + 1; j < n; j++)
         check (claimed[i] != claimed[j], "claim_slot distinct");
     }
-  check (claim_slot () < 0, "claim_slot -1 when exhausted");
+  check (claim_slot (&cfg) < 0, "claim_slot -1 when exhausted");
 
   /* count_running: only live boot pids count (leftover dirs with
      dead/missing/garbage pidfiles must not consume cap). */
@@ -113,7 +98,7 @@ main (void)
 
   snprintf (ephdir, sizeof ephdir, "%s/eph-live", base);
   snprintf (pidsdir, sizeof pidsdir, "%s/pids", ephdir);
-  mkdirs (pidsdir);
+  mkdir_p (pidsdir);
   snprintf (bootpath, sizeof bootpath, "%s/boot", pidsdir);
   make_file (bootpath, pidstr);
   snprintf (parkedpath, sizeof parkedpath, "%s/parked", pidsdir);
@@ -121,25 +106,25 @@ main (void)
 
   snprintf (ephdir, sizeof ephdir, "%s/eph-dead", base);
   snprintf (pidsdir, sizeof pidsdir, "%s/pids", ephdir);
-  mkdirs (pidsdir);
+  mkdir_p (pidsdir);
   snprintf (bootpath, sizeof bootpath, "%s/boot", pidsdir);
   make_file (bootpath, "999999\n");
 
   snprintf (ephdir, sizeof ephdir, "%s/eph-stale", base);
   snprintf (pidsdir, sizeof pidsdir, "%s/pids", ephdir);
-  mkdirs (pidsdir);
+  mkdir_p (pidsdir);
 
   snprintf (ephdir, sizeof ephdir, "%s/eph-garbage", base);
   snprintf (pidsdir, sizeof pidsdir, "%s/pids", ephdir);
-  mkdirs (pidsdir);
+  mkdir_p (pidsdir);
   snprintf (bootpath, sizeof bootpath, "%s/boot", pidsdir);
   make_file (bootpath, "notapid\n");
 
   snprintf (ephdir, sizeof ephdir, "%s/demo", base);
-  mkdirs (ephdir);
+  mkdir_p (ephdir);
 
-  check (count_running () == 1, "count_running counts only live boot pids");
-  check (count_parked () == 1, "count_parked counts parked markers");
+  check (count_running (&cfg) == 1, "count_running counts only live boot pids");
+  check (count_parked (&cfg) == 1, "count_parked counts parked markers");
 
   /* ip_allowed: NULL/empty allow-all, exact, prefix, fail-closed. */
   check (ip_allowed ("10.0.2.11", NULL) == 1, "ip_allowed NULL allows all");
@@ -155,7 +140,7 @@ main (void)
 
   /* rate_check: 0 disables; budget enforced per source/minute. */
   check (rate_check ("10.9.9.9", 0) == 1, "rate_check 0 disables");
-  rate_nbuckets = 0;
+  gate_rate_reset ();
   check (rate_check ("10.9.9.1", 2) == 1, "rate_check first allowed");
   check (rate_check ("10.9.9.1", 2) == 1, "rate_check second allowed");
   check (rate_check ("10.9.9.1", 2) == 0, "rate_check third refused");

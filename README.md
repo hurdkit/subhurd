@@ -255,12 +255,18 @@ flowchart TB
   starts `/hurd/overlayfs` on the mount point.
 - `mkbootstrap.py` - builds the bootstrap ext2 image plus the patched
   `ext2fs.static`/`startup` artifacts (via `make bootstrap`).
-- `src/subhurd-init.c` - PID 1 wrapper for subhurds. On the first boot of
-  an upper it applies identity/mask setup through the sealed overlay,
-  then execs `/hurd/startup`; later boots of the same upper reuse its
-  state.
-- `src/subhurd-gate.c` - ephemeral SSH gatekeeper that serves each incoming SSH
-  connection with a fresh subhurd (default listen address `127.0.0.1:2222`).
+- `src/subhurd-init.c` (+ `src/md5.c`, `src/hooks.c`, `src/masks.c`) -
+  PID 1 wrapper for subhurds. On the first boot of an upper it applies
+  identity/mask setup through the sealed overlay, then execs
+  `/hurd/startup`; later boots of the same upper reuse its state.
+  `masks.c` is the mask list, `hooks.c` the rc-script/translator
+  editors, `md5.c` the in-process RFC 1321 hash.
+- `src/subhurd-gate.c` (+ `src/gate-util.c`, `src/gate-boot.c`,
+  `src/gate-config.h`) - ephemeral SSH gatekeeper that serves each
+  incoming SSH connection with a fresh subhurd (default listen
+  address `127.0.0.1:2222`). `gate-util.c` holds pure helpers,
+  `gate-boot.c` boot/claim/teardown, `gate-config.h` the shared
+  `struct gate_config`.
 - `src/tcpsplice.c` - TCP splice helper for persistent forwarding (listen mode) and
   gatekeeper connections (stdio mode).
 - `tools/subhurd-add`, `tools/subhurd-del`, `tools/subhurd-list`,

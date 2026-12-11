@@ -121,6 +121,9 @@ def main():
          "-I", os.path.join(subhurd, "gen"),
          "-static", "-o", init_static,
          os.path.join(subhurd, "src", "subhurd-init.c"),
+         os.path.join(subhurd, "src", "md5.c"),
+         os.path.join(subhurd, "src", "hooks.c"),
+         os.path.join(subhurd, "src", "masks.c"),
          "-Wl,--start-group", "-lhurduser", "-lmachuser", "-lpthread", "-Wl,--end-group"])
 
     rootdir = os.path.join(tmpdir, "root")

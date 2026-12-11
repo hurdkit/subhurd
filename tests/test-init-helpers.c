@@ -3,19 +3,17 @@
    before any proc server exists in the guest, so a logic slip here
    silently unmasks credentials or refuses a boot-critical mask;
    pinning them on the host catches that without a VM run.
-   Including the source with main renamed gives the test the
-   production statics, exactly like test-init.c.  lock_passwords is
-   exercised on temp files and compared byte-for-byte, so the
-   rewrite cannot drift from its documented `*` locking. */
+   Links the production masks/hook objects, like test-init.c.
+   lock_passwords is exercised on temp files and compared
+   byte-for-byte, so the rewrite cannot drift from its documented
+   `*` locking. */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define main subhurd_init_main
-#include "../src/subhurd-init.c"
-#undef main
+#include "../src/masks.h"
 
 static int failures;
 
