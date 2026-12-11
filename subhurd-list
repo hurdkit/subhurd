@@ -25,8 +25,8 @@ case "${1:-}" in
     exit 0 ;;
 esac
 
-printf '%-16s %-12s %-4s %-8s %-40s %-6s %s\n' \
-  NAME IP SLOT UPPER-KIB PORT MODE STATE
+printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s\n' \
+  NAME IP SLOT UPPER-KIB PORT PARENT MODE STATE
 for d in $BASE/*/; do
   [ -f "$d/config" ] || continue
   NAME=${d%/}; NAME=${NAME##*/}
@@ -35,6 +35,8 @@ for d in $BASE/*/; do
   SLOT=$(awk '/^slot /{print $2}' "$d/config")
   PORT=$(awk '/^port /{print $2}' "$d/config")
   MODE=$(awk '/^mode /{print $2}' "$d/config")
+  PARENT=$(awk '/^parent /{print $2}' "$d/config")
+  [ -n "$PARENT" ] || PARENT=top
   KIB=
   if [ -d "$STORE/upper/$NAME" ]; then
     KIB=$(du -sk "$STORE/upper/$NAME" 2>/dev/null | cut -f1)
@@ -49,8 +51,8 @@ for d in $BASE/*/; do
   else
     STATE=stale
   fi
-  printf '%-16s %-12s %-4s %-8s %-40s %-6s %s\n' \
-    "$NAME" "$IP" "$SLOT" "${KIB:-0}" "$PORT" "$MODE" "$STATE"
+  printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s\n' \
+    "$NAME" "$IP" "$SLOT" "${KIB:-0}" "$PORT" "$PARENT" "$MODE" "$STATE"
   case "$NAME" in
     eph-*) ;;
     *)

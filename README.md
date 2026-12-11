@@ -483,9 +483,11 @@ subhurd-del NAME
   torn). `subhurd-clone SRC|NAME:STAMP NEW` forks an upper into a
   new persistent subhurd with its own slot/IP/port (identity marker
   dropped, so the clone re-identifies on first boot; stopped until
-  started). First boot after a clone can wedge sshd sessions
-  (auth succeeds, channel dies empty); one `subhurd-stop`/`start`
-  warm cycle clears it. Copies exclude live translator/runtime
+  started). First boot after a clone occasionally wedged sshd
+  sessions (auth succeeds, channel dies empty) before the
+  banner-gated add poll; fresh clones now log in first-try, and
+  one `subhurd-stop`/`start` warm cycle clears any recurrence.
+  Copies exclude live translator/runtime
   dirs (`proc/`, `servers/`, `run/`). `subhurd-rollback` in this
   sense is: stop, replace the
   upper with a snapshot's `upper/` copy, start.
@@ -496,12 +498,40 @@ subhurd-del NAME
   ephemerals, unowned uppers and unclaimed slots; persistent stale
   subhurds are reported, never deleted. Uppers still have no quota;
   `subhurd-list` shows sizes.
-- **Nested boots (slice A):** `subhurd-add NAME --parent PARENT` boots
-  NAME over PARENT's merged overlay root via explicit `--lowerdir`
-  (own upper/slot/IP/port; parent recorded in config). Slice A
-  reachability is from *inside* the parent (ssh parent -> child IP);
-  top-level splice/gate reachability for nested children is slice B
-  (per-level subnet/mux). Gate ephemerals cannot be parents.
+- **Nested boots:** `subhurd-add NAME --parent PARENT` boots NAME
+  over PARENT's merged overlay root via explicit `--lowerdir` (own
+  upper/slot; `parent` + `depth` recorded in config). Each parent
+  runs its own eth-multiplexer on its `eth0` and a dual-interface
+  pfinet (installed by the runsystem hook), so nested children get
+  their own subnet behind the parent: `10.0.3.(slot+10)`, gateway
+  `10.0.3.2` on the parent's mux. The child's `eth0` binds the
+  parent vdev for its slot (resolved through the parent mount at
+  boot). Example::
+
+    subhurd-add demo
+    subhurd-add worker --parent demo
+    # worker is nested over demo's root on 10.0.3.(slot+10): from
+    # inside demo (ssh -p <demo-port> localhost) ssh root@<worker-ip>.
+    # config: cat $BASE/worker/config   (parent demo, depth 1)
+
+  Reachability is uniform at every depth (`ssh -p <port>
+  localhost` from the top level, like a top-level subhurd): the
+  child's top-level splice lands on a relay splice running
+  inside its parent (per-child port `3200+slot`), chained through
+  each ancestor, and `subhurd-status` probes the splice port
+  (with a parent-ssh fallback). Login from inside the parent
+  (`ssh root@<ip>` over the fabric) still works. Depth to 3 is
+  supported (`10.0.(2+depth).x` fabrics); a nested child can
+  itself be a parent. Prep needs the parent SSH key at
+  `$BASE/parent.key` (the harness key operators already use for
+  guest→subhurd logins; nested adds fail loudly without it, a
+  reachable ancestor chain, or the parent mux). Gate ephemerals
+  cannot be parents. A nested child whose ancestor chain is down
+  is unreachable from the top level even though the child itself
+  may be healthy behind its parent.
+  Lifecycle guards: `subhurd-del`/`subhurd-stop`/`subhurd-rename`
+  refuse a recorded parent (stop only while a child is live),
+  and `subhurd-config` refuses slot/ip edits on nested children.
 - **Layering without nested boots:** upper-level composition from the
   top level, e.g.::
 
@@ -516,8 +546,8 @@ subhurd-del NAME
     subhurd-start leaf   # leaf is its own top-level subhurd
 
   Each level there is a sibling top-level subhurd. True nested
-  booting (slice A) is above; per-level addressing/gate plumbing
-  (slice B) remains (see `stuff/missing.md` Nesting).
+  booting (full B, depth to 3 with top-level reachability) is
+  above.
 - **`subhurd-del`:** stops the boot/splice helpers, goaways the overlay
   mount (`settrans -g`, overlay pid as backstop), removes the subhurd's
   directory AND its `upper/<name>`+`work/<name>`, and releases its slot.

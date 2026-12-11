@@ -864,9 +864,22 @@ ensure_pfinet_hook (void)
      watchdog workarounds below are retained until that proc is
      shipped in the deb/image payload and A/B-verified, then they
      should be deleted (see ensure_bash_as_sh). */
-  static const char marker[] = "subhurd-init hook: start pfinet";
+  /* The hook is a SPAN: from the first line of RUNSYSTEM_HOOK to the
+     anchor line.  On a marker bump (hook text changed materially),
+     REPLACE that span with the new text instead of appending a
+     second block: runsystem executes top to bottom, so a stale
+     single-interface pfinet line above the anchor would boot first
+     and EBUSY the dual-interface replacement (the pre-full-B
+     upgrade bug this replaces).  The span start is the hook's first
+     line text; the span end is the anchor.  Anything outside the
+     span is preserved verbatim.  Depth-1 only: a depth-2 child
+     would need its own parent mux on a second fabric, which this
+     hook does not provide. */
+  static const char marker[] = "subhurd-init hook: parent mux";
+  static const char span_start[] =
+    "# subhurd-init hook: start pfinet as a child-proc citizen";
   FILE *u;
-  char *contents, *at;
+  char *contents, *at, *ss;
   long len;
   int already;
 
@@ -874,23 +887,39 @@ ensure_pfinet_hook (void)
   if (! contents)
     return;
   already = memmem (contents, len, marker, sizeof marker - 1) != NULL;
-  at = already ? NULL : strstr (contents, anchor);
-  if (! already && ! at)
+  at = strstr (contents, anchor);
+  ss = strstr (contents, span_start);
+  if (! at)
     console ("subhurd-init: runsystem anchor not found (pfinet hook skipped)\n");
   else if (! already)
     {
-      long off = at - contents;
-      /* Hook, then the original tail from the anchor on.  One
-	 write_at per piece keeps the fsync in one place; if the
-	 tail piece fails, truncate back to the anchor offset so a
-	 marker-present but tail-less/corrupt runsystem cannot
-	 survive (the next boot re-attempts the insertion). */
-      if (write_at (u, off, RUNSYSTEM_HOOK, strlen (RUNSYSTEM_HOOK),
-		    "runsystem", "/etc/hurd/runsystem.gnu") < 0
-	  || write_at (u, off + (long) strlen (RUNSYSTEM_HOOK),
-		       contents + off, len - off,
-		       "runsystem", "/etc/hurd/runsystem.gnu") < 0)
-	truncate_at (u, off, "runsystem", "/etc/hurd/runsystem.gnu");
+      /* Replace [start, anchor) with RUNSYSTEM_HOOK when a stale
+	 span exists (ss before at); otherwise insert at the anchor.
+	 Build the new file image in memory first (prefix + hook +
+	 tail from the anchor), then write it in ONE write_at from
+	 offset 0 and truncate: no piece can observe a half-spliced
+	 file, and a failed write rolls back by truncating to the
+	 original length (the next boot re-attempts the edit). */
+      long start = (ss && ss < at) ? (long) (ss - contents) : (long) (at - contents);
+      long anchor_off = (long) (at - contents);
+      long hook_len = (long) strlen (RUNSYSTEM_HOOK);
+      long tail_len = len - anchor_off;
+      long new_len = start + hook_len + tail_len;
+      char *img = malloc (new_len > 0 ? new_len : 1);
+      if (! img)
+	{
+	  console ("subhurd-init: runsystem splice: out of memory\n");
+	  free (contents);
+	  fclose (u);
+	  return;
+	}
+      memcpy (img, contents, start);
+      memcpy (img + start, RUNSYSTEM_HOOK, hook_len);
+      memcpy (img + start + hook_len, contents + anchor_off, tail_len);
+      if (write_at (u, 0, img, new_len, "runsystem", "/etc/hurd/runsystem.gnu") < 0
+	  || truncate_at (u, new_len, "runsystem", "/etc/hurd/runsystem.gnu") < 0)
+	truncate_at (u, len, "runsystem", "/etc/hurd/runsystem.gnu");
+      free (img);
     }
   free (contents);
   fclose (u);
@@ -983,8 +1012,36 @@ rm_ssh_host_keys (void)
    synced); the fresh-mask path writes the marker last and
    returns 0.  Either way the caller falls through to the
    startup handoff. */
+/* Default gateway for IP: the .2 host of its /24 (10.0.2.x ->
+   10.0.2.2 top level; nested 10.0.3.x -> 10.0.3.2 parent).  An
+   explicit --gateway= overrides (subhurd-boot passes it for
+   nested children whose parent gateway is not .2 by convention). */
+static void
+default_gateway (const char *ip, char *buf, size_t len)
+{
+  const char *last = strrchr (ip, '.');
+  /* Require a dotted-quad shape: at least three dots, digits after
+     the last dot.  Anything else (short hostnames, truncated argv)
+     falls back to the top-level gateway instead of deriving a
+     nonsense prefix like ".2" from ".hostname". */
+  if (last && last != ip && strchr (ip, '.') && strchr (strchr (ip, '.') + 1, '.')
+      && strchr (strchr (strchr (ip, '.') + 1, '.') + 1, '.') == last)
+    {
+      int ok = 1;
+      const char *p;
+      for (p = last + 1; *p; p++)
+	if (*p < '0' || *p > '9') ok = 0;
+      if (ok && last[1])
+	{
+	  snprintf (buf, len, "%.*s.2", (int) (last - ip), ip);
+	  return;
+	}
+    }
+  snprintf (buf, len, "10.0.2.2");
+}
+
 static int
-apply_masks (const char *name, const char *ip,
+apply_masks (const char *name, const char *ip, const char *gateway,
              const char *mask_file)
 {
   char machine_id[33], buf[1024];
@@ -1043,12 +1100,19 @@ apply_masks (const char *name, const char *ip,
      mux port to the subhurd device master as "eth0" (see
      set_socket_translators for why the bare name must not resolve
      as a file).  */
-  snprintf (buf, sizeof buf,
-	    "auto eth0\n"
-	    "iface eth0 inet static\n"
-	    "\taddress %s\n"
-	    "\tnetmask 255.255.255.0\n"
-	    "\tgateway 10.0.2.2\n", ip);
+  {
+    char gw[64];
+    if (gateway && *gateway)
+      snprintf (gw, sizeof gw, "%s", gateway);
+    else
+      default_gateway (ip, gw, sizeof gw);
+    snprintf (buf, sizeof buf,
+	      "auto eth0\n"
+	      "iface eth0 inet static\n"
+	      "\taddress %s\n"
+	      "\tnetmask 255.255.255.0\n"
+	      "\tgateway %s\n", ip, gw);
+  }
   if (write_file ("/etc/network/interfaces", buf, strlen (buf), 0644) < 0)
     mask_failed = 1;
 
@@ -1230,6 +1294,7 @@ main (int argc, char **argv)
 {
   const char *name, *ip;
   const char *mask_file = NULL;
+  const char *gateway = NULL;
 
   /* libdiskfs inserts its own --kernel-task=N as argv[1] of the
      --boot-command (boot-start.c argz_insert).  Remember the port
@@ -1289,7 +1354,7 @@ main (int argc, char **argv)
     }
   if (argc < argi + 2)
     {
-      console ("usage: subhurd-init NAME IP [--mask-file=PATH]\n");
+      console ("usage: subhurd-init NAME IP [--mask-file=PATH] [--gateway=IP]\n");
       exit (100);
     }
   name = argv[argi];
@@ -1297,6 +1362,8 @@ main (int argc, char **argv)
   for (int i = argi + 2; i < argc; i++)
     if (! strncmp (argv[i], "--mask-file=", 12))
       mask_file = argv[i] + 12;
+    else if (! strncmp (argv[i], "--gateway=", 10))
+      gateway = argv[i] + 10;
     else
       console ("subhurd-init: ignoring unknown argument %s\n", argv[i]);
 
@@ -1370,7 +1437,7 @@ main (int argc, char **argv)
 #endif
 
 
-  apply_masks (name, ip, mask_file);
+  apply_masks (name, ip, gateway, mask_file);
 
   /* Handoff: fresh-task exec of /hurd/startup (see below). */
 #ifdef __GNU__

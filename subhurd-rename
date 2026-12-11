@@ -52,6 +52,21 @@ if [ -f "$OLDDIR/pids/boot" ] && kill -0 "$(cat "$OLDDIR/pids/boot" 2>/dev/null)
   exit 1
 fi
 
+# Renaming a recorded parent breaks every child's --lowerdir
+# (the mount path $MNT_ROOT/$OLD moves) and their parent config.
+# Refuse while any child records OLD as its parent; rename the
+# children (or delete them) first.
+CHILDREN=
+for cd in "$BASE"/*/; do
+  [ -f "$cd/config" ] || continue
+  [ "$(awk '/^parent /{print $2}' "$cd/config" 2>/dev/null)" = "$OLD" ] && CHILDREN="$CHILDREN ${cd%/}"
+done
+CHILDREN=${CHILDREN# }
+if [ -n "$CHILDREN" ]; then
+  echo "subhurd-rename: $OLD is the recorded parent of:$CHILDREN; rename those first" >&2
+  exit 1
+fi
+
 mv "$OLDDIR" "$NEWDIR" || exit 1
 # Config name line follows the directory (slot/IP/port unchanged).
 awk -v n="$NEW" 'BEGIN{OFS=" "} $1=="name"{$2=n} {print}' "$NEWDIR/config" > "$NEWDIR/config.tmp" \

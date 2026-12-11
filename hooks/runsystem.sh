@@ -1,6 +1,25 @@
 # subhurd-init hook: start pfinet as a child-proc citizen (see
 # subhurd-init.c).  Must precede rcS networking.
-/usr/bin/settrans -a /servers/socket/2 /hurd/pfinet -6 /servers/socket/26 --interface=eth0
+# Parent mux for nested children (full B): a second eth-multiplexer
+# bridged to this subhurd's own eth0 device gives nested children
+# their own L2 fabric (vdevs at /dev/eth0m/<n>) without touching the
+# live pfinet above.  The parent's main pfinet also opens vdev 0
+# (second --interface: devices only -- addresses go through the
+# routing socket afterwards, because pfinet_bind is invoked during
+# option parsing and a second -4/-6 bind to a fresh node EBUSYs in
+# the observed Hurd build).  The 10.0.3.2 address and the nested
+# routes are installed by subhurd-add prep from the TOP level over
+# ssh; if this mux fails to start, nested adds fail loudly instead
+# of falling back to the top fabric.  Active-only settrans (-a):
+# the passive record on the overlay-owned /dev/eth0m node ERANGEs
+# ("Numerical result out of range", observed live), exactly like
+# the pfinet/null/random installs below.  --interface must be the
+# absolute /dev/eth0 path: the bare name fails lookup from the
+# mux's cwd (observed live).  Eth0 here is the boot -f mapping to
+# the top-level mux slot, so frames for locally-addressed vdev
+# MACs are suppressed from leaking upstream by the top mux.
+/usr/bin/settrans -a /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0 </etc/hostname >>/var/log/nullhook.log 2>&1
+/usr/bin/settrans -a /servers/socket/2 /hurd/pfinet -6 /servers/socket/26 --interface=/dev/eth0m/0 --interface=eth0
 # Child-citizen pflocal on /dev/log: sshd-session's fork reauth of
 # its log socket fd must rendezvous on the child's auth; a log
 # socket served by the top level's (autostarted) pflocal wedges

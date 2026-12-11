@@ -49,7 +49,7 @@ SCRIPTS = subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
 	  subhurd-net-setup subhurd-teardown subhurd-stop subhurd-start \
 	  subhurd-restart subhurd-status subhurd-logs subhurd-console \
 	  subhurd-snapshot subhurd-clone subhurd-rename subhurd-config \
-	  subhurd-gc
+	  subhurd-gc subhurd-claim-slot
 GEN_HDR = build/gen/run_hook.h
 TEST_BINS = build/tests/test-init build/tests/test-init-helpers build/tests/test-gate
 

@@ -32,6 +32,20 @@ esac
 DIR=$BASE/$NAME
 
 [ -d "$DIR" ] || { echo "subhurd-del: no such subhurd $NAME" >&2; exit 1; }
+# A recorded parent with children must not be deleted out from
+# under them: the children's lower root (this overlay) and mux
+# fabric vanish with it.  Delete (or stop) the children first.
+CHILDREN=
+for cd in "$BASE"/*/; do
+  [ -f "$cd/config" ] || continue
+  [ "$(awk '/^parent /{print $2}' "$cd/config" 2>/dev/null)" = "$NAME" ] && CHILDREN="$CHILDREN ${cd%/}"
+done
+# Trim the leading space for the message; empty means no children.
+CHILDREN=${CHILDREN# }
+if [ -n "$CHILDREN" ]; then
+  echo "subhurd-del: $NAME is the recorded parent of:$CHILDREN; delete those first" >&2
+  exit 1
+fi
 SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
 
 # Shared stop order (splice argv reap, splice/boot pidfiles,

@@ -88,6 +88,9 @@ reap_overlay_by_argv () { # sig: TERM or KILL every live overlay for NAME
 # subhurd's splice is hit; PORT/IP come from the config.
 PORT=$(awk '/^port /{print $2}' "$DIR/config" 2>/dev/null)
 IP=$(awk '/^ip /{print $2}' "$DIR/config" 2>/dev/null)
+SLOT=$(awk '/^slot /{print $2}' "$DIR/config" 2>/dev/null)
+RPORT=
+case "$SLOT" in ''|*[!0-9]*) ;; *) RPORT=$((3200 + SLOT)) ;; esac
 if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
   for p in /proc/[0-9]*; do
     cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
@@ -95,6 +98,15 @@ if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
     case "$cmd" in
       *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
         kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
+      # Relay splices for this child's reachability chain run
+      # inside its ancestors (per-child port 3200+slot), so no
+      # pidfile here names them; reap by exact argv instead.  The
+      # chain target varies per depth, so match argv0 + listen
+      # port only (3200+slot is this child's own relay port).
+      # Anchored at argv0: an unanchored substring would match the
+      # parent watcher's cmdline (it embeds this pattern text).
+      "/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT "*)
+        [ -n "$RPORT" ] && kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
     esac
   done
 fi

@@ -51,6 +51,24 @@ if [ -f "$DIR/pids/boot" ] && kill -0 "$(cat "$DIR/pids/boot" 2>/dev/null)" 2>/d
   exit 1
 fi
 
+# Nested children: slot/ip define the vdev binding + fabric on
+# the parent mux.  Editing them here would desync config from the
+# parent-side reality (vdev number, gateway line, prep state), so
+# refuse slot/ip edits on depth>=1 records.  Port edits remain
+# allowed (the splice is top-level and independent of the fabric).
+PARENT_REC=$(awk '/^parent /{print $2}' "$DIR/config" 2>/dev/null)
+DEPTH_REC=$(awk '/^depth /{print $2}' "$DIR/config" 2>/dev/null)
+case "$DEPTH_REC" in ''|*[!0-9]*) DEPTH_REC=0 ;; esac
+if [ "$DEPTH_REC" -ge 1 ] || { [ -n "$PARENT_REC" ] && [ "$PARENT_REC" != top ]; }; then
+  for kv in "$@"; do
+    case "$kv" in
+      slot=*|ip=*)
+        echo "subhurd-config: $NAME is nested (parent ${PARENT_REC:-?}, depth $DEPTH_REC); slot/ip edits refused (delete and re-add to change fabric)" >&2
+        exit 1 ;;
+    esac
+  done
+fi
+
 # Parse and validate all pairs before touching anything.
 NEWSLOT=
 NEWIP=

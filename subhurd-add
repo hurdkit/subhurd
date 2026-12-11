@@ -31,8 +31,8 @@ NAME reports its port, a stopped NAME is started in place).
   --port PORT        host splice port (default 2200+slot)
   --mask-file FILE   extra first-boot masks (see README Masking)
   --parent PARENT    nest NAME over running PARENT's overlay root
-                     (own upper/slot/IP/port; slice A: reachable
-                     only from inside PARENT until slice B nets)
+                     (own upper/slot/IP; depth to 3; reachable from
+                     the top level via its splice port)
 EOF
 }
 while [ $# -gt 0 ]; do
@@ -76,11 +76,32 @@ if [ -n "$PARENT" ]; then
   esac
   [ -f "$BASE/$PARENT/config" ] || { echo "subhurd-add: --parent $PARENT has no config" >&2; exit 1; }
   [ "$PARENT" != "$NAME" ] || { echo "subhurd-add: --parent must differ from NAME" >&2; exit 2; }
+  PDEPTH0=$(awk '/^depth /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+  case "$PDEPTH0" in ''|*[!0-9]*) PDEPTH0=0 ;; esac
+  # Depth cap: each level adds an overlayfs nesting hop and a
+  # splice hop (see the reachability note below).  Depth 1 and 2
+  # are live-proven; depth 3 is allowed by the same recursion,
+  # anything deeper is refused until it is exercised.
+  [ $((PDEPTH0 + 1)) -le 3 ] || { echo "subhurd-add: --parent $PARENT depth $PDEPTH0 exceeds the supported nesting depth (3)" >&2; exit 1; }
+  # Top-level reachability is a splice CHAIN: the top-level splice
+  # lands on the parent's relay splice, which lands on the child's
+  # sshd.  The parent must have a recorded splice port (every
+  # subhurd does once it is added; a parent recorded before chained
+  # splices existed needs no special record here, its port is all
+  # the chain needs).
+  [ "$(awk '/^port /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)" ] || { echo "subhurd-add: --parent $PARENT has no port recorded (reachability chain needs it)" >&2; exit 1; }
 fi
 
 DIR=$BASE/$NAME
 
 if [ -d "$DIR" ]; then
+  if [ ! -f "$DIR/config" ]; then
+    # Leftover from an aborted create (boot made console.log before
+    # config landed, or a crashed add): refuse to restart on an
+    # empty record instead of booting with empty SLOT/IP.
+    echo "subhurd-add: $NAME exists but has no config (incomplete create?); clean up with 'subhurd-del $NAME' first" >&2
+    exit 1
+  fi
   if [ -f "$DIR/pids/boot" ] && kill -0 "$(cat "$DIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
     echo "$NAME already running: ssh -p $(awk '/^port /{print $2}' "$DIR/config") localhost"
     exit 0
@@ -96,8 +117,23 @@ if [ -d "$DIR" ]; then
     PARENT=$(awk '/^parent /{print $2}' "$DIR/config")
     [ "$PARENT" = top ] && PARENT=
   fi
+  # Backfill depth for configs written before depth existed, derived
+  # from the recorded parent (0 for top-level).
+  if ! grep -q '^depth ' "$DIR/config" 2>/dev/null; then
+    if [ -n "$PARENT" ]; then
+      PDEPTH=$(awk '/^depth /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+      case "$PDEPTH" in ''|*[!0-9]*) PDEPTH=0 ;; esac
+      printf 'depth %s\n' "$((PDEPTH + 1))" >> "$DIR/config"
+    else
+      printf 'depth 0\n' >> "$DIR/config"
+    fi
+  fi
   IP=$(awk '/^ip /{print $2}' "$DIR/config")
   PORT=$(awk '/^port /{print $2}' "$DIR/config")
+  # DEPTH for prep/fabric derivation below (restart path): read the
+  # recorded depth (backfilled above for old configs).
+  DEPTH=$(awk '/^depth /{print $2}' "$DIR/config" 2>/dev/null)
+  case "$DEPTH" in ''|*[!0-9]*) DEPTH=0 ;; esac
   # Leftover teardown (stale reclaim): the previous boot/splice
   # died but the overlay mount (and possibly its child tasks) can
   # outlive them.  Restarting on top of a live stale mount makes
@@ -120,46 +156,39 @@ if [ -d "$DIR" ]; then
     fi
   fi
 else
-  # Claim the lowest free slot: mkdir is atomic, so two concurrent
-  # managers cannot take the same slot.  Slots 1..MAXSLOTS map to mux
-  # interface eth0m/<slot>, IP 10.0.2.(slot+10), port 2200+slot.
-  MAXSLOTS=${SUBHURD_MAXSLOTS:-63}
-  case "$MAXSLOTS" in
-    ''|*[!0-9]*) echo "subhurd-add: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2 ;;
-  esac
-  [ "$MAXSLOTS" -ge 1 ] 2>/dev/null || { echo "subhurd-add: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2; }
-  SLOT=
-  for i in $(seq 1 "$MAXSLOTS"); do
-    # Slot 5 maps to 10.0.2.15 (top-level guest IP): unreachable.
-    if [ "$i" = 5 ]; then continue; fi
-    if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; break; fi
-    # Slot taken: reclaim it if its owner is gone (config absent,
-    # or boot pid dead AND splice pid dead -- the subhurd-list
-    # "stale" definition).  A live owner is never stolen.
-    for d in "$BASE"/*/; do
-      [ -f "$d/config" ] || continue
-      oslot=$(awk '/^slot /{print $2}' "$d/config")
-      [ "$oslot" = "$i" ] || continue
-      alive=
-      # Boot liveness is the ownership test (the list rule): a live
-      # splice forwarding to a dead child must not pin the slot.
-      if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot" 2>/dev/null)" 2>/dev/null; then
-        alive=1
-      fi
-      # A deliberately stopped owner keeps its reservation: only a
-      # crashed (stale, unstopped) owner's slot may be reclaimed.
-      [ -f "$d/stopped" ] && alive=1
-      if [ -z "$alive" ]; then
-        echo "subhurd-add: reclaiming stale slot $i from ${d%/} (owner dead)"
-        rmdir "$BASE/.slots/$i" 2>/dev/null || true
-        if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; fi
-      fi
-      break
-    done
-    [ -n "$SLOT" ] && break
-  done
-  [ "$SLOT" ] || { echo "subhurd-add: no free slots (1..$MAXSLOTS exhausted); remove unused subhurds with subhurd-del or stale slot dirs under $BASE/.slots" >&2; exit 1; }
-  IP=${IP:-10.0.2.$((SLOT + 10))}
+  # Claim the lowest free slot via the shared helper (atomic mkdir;
+  # skips slot 5; reclaims only crashed owners, never stopped ones).
+  SLOT=$("$BASE/bin/subhurd-claim-slot") || exit 1
+  # Nested children (full B) get their own subnet behind the
+  # parent's mux.  The third octet encodes the CHILD's depth:
+  # 10.0.(2+depth).(slot+10) with gateway .2 owned by the parent's
+  # dual-interface pfinet on mux vdev 0 (installed by the
+  # runsystem hook; addresses by prep below).  Depth 1 -> 10.0.3.x,
+  # depth 2 -> 10.0.4.x, so per-level fabrics never collide.  The
+  # child binds the parent vdev SLOT, never a top fabric slot.
+  # Top-level children keep 10.0.2.(slot+10) (gateway derived by
+  # subhurd-init in all cases).  Depth is computed BEFORE claiming
+  # the DIR so --ip validation can use the fabric prefix.
+  DEPTH=0
+  if [ -n "$PARENT" ]; then
+    PDEPTH=$(awk '/^depth /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+    case "$PDEPTH" in ''|*[!0-9]*) PDEPTH=0 ;; esac
+    DEPTH=$((PDEPTH + 1))
+  fi
+  FABRIC3=$((2 + DEPTH))
+  if [ -n "$IP" ]; then
+    # An explicit --ip must sit on this child's fabric, else it is
+    # unreachable by construction (wrong mux / wrong gateway).
+    case "$IP" in
+      10.0.$FABRIC3.*) ;;
+      *) echo "subhurd-add: --ip $IP is not on this child's fabric 10.0.$FABRIC3.0/24 (depth $DEPTH); refusing" >&2; exit 2 ;;
+    esac
+    # Host octet follows the slot rule (slot+10) unless the caller
+    # pinned a full address that still matches; warn on mismatch
+    # is unnecessary: the gateway derives from the /24 regardless.
+  else
+    IP=10.0.$FABRIC3.$((SLOT + 10))
+  fi
   PORT=${PORT:-$((2200 + SLOT))}
   # Claim the NAME atomically BEFORE writing config/pidfiles: a
   # concurrent add of the same NAME must lose here, not overwrite
@@ -177,9 +206,26 @@ else
     fi
     exit 1
   fi
+  # DEPTH was computed above (before --ip validation); reuse it.
   mkdir -p "$DIR/pids"
-  printf 'name %s\nslot %s\nip %s\nmux eth0m/%s\nport %s\nmode persistent\ncreated %s\nparent %s\n' \
-    "$NAME" "$SLOT" "$IP" "$SLOT" "$PORT" "$(date +%s)" "${PARENT:-top}" > "$DIR/config"
+  # mux names the fabric the slot indexes: top-level children bind
+  # the top mux (eth0m/<slot>); nested children bind the PARENT
+  # mux (parent-eth0m/<slot>) so list/status never imply top-level
+  # reachability for a behind-the-parent address.
+  if [ -n "$PARENT" ]; then
+    MUXFIELD="parent-eth0m/$SLOT"
+  else
+    MUXFIELD="eth0m/$SLOT"
+  fi
+  printf 'name %s\nslot %s\nip %s\nmux %s\nport %s\nmode persistent\ncreated %s\nparent %s\ndepth %s\n' \
+    "$NAME" "$SLOT" "$IP" "$MUXFIELD" "$PORT" "$(date +%s)" "${PARENT:-top}" "${DEPTH:-0}" > "$DIR/config"
+  # Record the nested subnet gateway for teardown/prep symmetry:
+  # the parent (.2 of its fabric /24) owns it on its mux; children
+  # derive the same gateway by default in subhurd-init, so this is
+  # informational (and the --gateway override channel if ever set).
+  if [ -n "$PARENT" ]; then
+    printf 'gateway 10.0.%s.2\n' "$FABRIC3" >> "$DIR/config"
+  fi
 fi
 # Stage (or re-stage) the extra-mask list where subhurd-init can read
 # it inside the subhurd (through the overlay).  First boot only
@@ -202,8 +248,25 @@ fi
 # slirp hostfwd, which delivers to the guest's 10.0.2.15 address, can
 # reach it too; loopback-only would refuse slirp connections while
 # in-guest 127.0.0.1 tests still pass.
-$BASE/bin/tcpsplice -l 0.0.0.0:$PORT $IP:22 &
-echo $! > "$DIR/pids/splice"
+# Nested children live behind the parent mux (10.0.3.x), so a plain
+# splice here would listen but never connect.  Instead each ancestor
+# runs a relay splice (started below during prep): PORT -> (top) ->
+# parent relay port -> (parent) -> child IP:22, chained per depth.
+# Relay splices run INSIDE their ancestor (pidfiles go through the
+# ancestor's own $BASE view, not this top-level $DIR), so teardown of
+# the child cannot reap them by pidfile; subhurd-teardown matches
+# them by exact argv when the child is torn down.
+if [ -z "$PARENT" ]; then
+  $BASE/bin/tcpsplice -l 0.0.0.0:$PORT $IP:22 &
+  echo $! > "$DIR/pids/splice"
+else
+  # Chain target starts as the child's own address; each ancestor
+  # hop below rewrites it to that ancestor's relay port.  The final
+  # top-level splice lands on the depth-1 ancestor's relay; for a
+  # depth-1 this whole block collapses to the parent only.
+  CHAIN_IP=$IP
+  CHAIN_PORT=22
+fi
 
 # The overlay launcher (run by subhurd-boot) creates upper/<NAME> +
 # work/<NAME> under the sealed store on first boot and seeds the
@@ -211,24 +274,128 @@ echo $! > "$DIR/pids/splice"
 # identity).  Pass the staged mask list when present (fresh upper:
 # subhurd-init applies it on first boot; on a re-boot it is ignored
 # via the marker).
-# Nested (slice A): lower is the parent's merged overlay root.
-# The launcher resolves it under CRDIR (top level for top-level
-# callers); networking for the nested child is slice B, so its
-# splice/IP below are the top-level reservation only until then.
+# Nested (full B): lower is the parent's merged overlay root
+# (explicit --lowerdir below); the child binds the parent vdev
+# SLOT through the parent mount (see subhurd-boot).  Parent prep
+# below installs the 10.0.3.2 address BEFORE boot; a parent
+# without the mux (pre-full-B upper) fails here.
 MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
+PARENT_IP=
+PARENT_KEY=${SUBHURD_PARENT_KEY:-$BASE/parent.key}
+PARENT_PORT=
+if [ -n "$PARENT" ]; then
+  PARENT_IP=$(awk '/^ip /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+  PARENT_PORT=$(awk '/^port /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+  [ -n "$PARENT_IP" ] && [ -n "$PARENT_PORT" ] || {
+    echo "subhurd-add: parent $PARENT has no ip/port recorded" >&2; exit 1; }
+  [ -r "$PARENT_KEY" ] || {
+    echo "subhurd-add: parent ssh key $PARENT_KEY not readable (nested prep needs it)" >&2; exit 1; }
+  # Parent prep (idempotent): ensure the nested gateway address on
+  # the parent mux vdev 0.  The parent pfinet is the dual-interface
+  # one from the runsystem hook; ifconfig on the vdev ANSWERS on
+  # the routing socket (no alias on the live eth0 pfinet, which
+  # wedges -- observed live).  The connected /24 route that comes
+  # with the address covers every nested child; no per-host route
+  # is needed.  Verify by READING BACK the address (a failed add
+  # masked as success before): ifconfig output must show it.
+  FABRIC3=$((2 + DEPTH))
+  GWADDR="10.0.$FABRIC3.2"
+  PREP_OUT=$(timeout 20 ssh -i "$PARENT_KEY" -p "$PARENT_PORT" \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1 \
+      "timeout 8 ifconfig /dev/eth0m/0 $GWADDR netmask 255.255.255.0 2>/dev/null; timeout 8 ifconfig /dev/eth0m/0 2>/dev/null" 2>/dev/null)
+  case "$PREP_OUT" in
+    *"inet address $GWADDR"*|*"inet addr:$GWADDR"*|*"$GWADDR"*) ;;
+    *) echo "subhurd-add: parent prep failed for $PARENT (mux missing? parent booted pre-full-B? recreate its upper)" >&2; exit 1 ;;
+  esac
+  # Relay splices for the reachability chain, innermost first
+  # (direct parent, then each ancestor up to the depth-1 one).
+  # Each ancestor listens (wildcard: the next hop reaches it over
+  # its fabric) on this child's OWN relay port 3200+slot (per-child,
+  # so siblings never share a relay listener in an ancestor) and
+  # forwards to the current chain target; the chain target for the
+  # next hop out becomes this ancestor's own fabric address:relay
+  # port.  The ancestor's tcpsplice is the deployed binary seen
+  # through ITS root (--lowerdir), reached over the ancestor's
+  # recorded splice port (uniform per depth, now that nested
+  # children have splices too); the pidfile lands in the ancestor's
+  # $BASE view (pidfiles are not per-child here) and is reaped by
+  # subhurd-teardown's argv match.  A stale relay from an earlier
+  # add of this same child is killed by exact-argv match first
+  # (restart keeps the port).  Ancestor reachability is verified
+  # before any relay starts, so a dead ancestor fails loudly here
+  # instead of booting an unreachable child.
+  RPORT=$((3200 + SLOT))
+  _anc=$PARENT
+  _next_ip=$CHAIN_IP; _next_port=$CHAIN_PORT
+  while [ -n "$_anc" ] && [ "$_anc" != top ]; do
+    _anc_ip=$(awk '/^ip /{print $2}' "$BASE/$_anc/config" 2>/dev/null)
+    _anc_port=$(awk '/^port /{print $2}' "$BASE/$_anc/config" 2>/dev/null)
+    _anc_parent=$(awk '/^parent /{print $2}' "$BASE/$_anc/config" 2>/dev/null)
+    [ -n "$_anc_ip" ] && [ -n "$_anc_port" ] || {
+      echo "subhurd-add: ancestor $_anc has no ip/port recorded (reachability chain broken)" >&2; exit 1; }
+    timeout 15 ssh -i "$PARENT_KEY" -p "$_anc_port" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1 \
+        "true" >/dev/null 2>&1 || {
+        echo "subhurd-add: ancestor $_anc is unreachable via its splice port $_anc_port (chain broken; start it first)" >&2; exit 1; }
+    timeout 25 ssh -i "$PARENT_KEY" -p "$_anc_port" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1 \
+        "timeout 10 sh -c 'for p in /proc/[0-9]*; do [ \"\${p#/proc/}\" = \"\$\$\" ] && continue; c=\$(tr \"\\\\0\" \" \" <\$p/cmdline 2>/dev/null); case \"\$c\" in \"/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT \"*) kill \${p#/proc/} 2>/dev/null;; esac; done'; setsid nohup /var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT $_next_ip:$_next_port >/tmp/relay-$NAME.log 2>&1 & echo \$! > /tmp/relay-$NAME.pid; sleep 1; kill -0 \$(cat /tmp/relay-$NAME.pid) 2>/dev/null && echo RELAY_OK || echo RELAY_FAIL" 2>/dev/null \
+      | grep -q RELAY_OK || {
+        echo "subhurd-add: relay splice in ancestor $_anc failed (parent ssh or tcpsplice missing?)" >&2; exit 1; }
+    _next_ip=$_anc_ip; _next_port=$RPORT
+    _anc=$_anc_parent
+  done
+  # Top-level splice lands on the outermost relay (depth-1 ancestor).
+  $BASE/bin/tcpsplice -l 0.0.0.0:$PORT $_next_ip:$_next_port &
+  echo $! > "$DIR/pids/splice"
+  unset _anc _anc_ip _anc_port _anc_parent _next_ip _next_port
+fi
 BOOTARGS=
 [ -f "$DIR/extra-mask" ] && BOOTARGS="$BOOTARGS --mask-file=$DIR/extra-mask"
 if [ -n "$PARENT" ]; then
-  BOOTARGS="$BOOTARGS --lowerdir=$MNT_ROOT/$PARENT"
+  BOOTARGS="$BOOTARGS --lowerdir=$MNT_ROOT/$PARENT --parent=$PARENT --parent-ip=$PARENT_IP"
 fi
 # shellcheck disable=SC2086 (BOOTARGS is a fixed token list)
 $BASE/bin/subhurd-boot "$NAME" "$SLOT" "$IP" $BOOTARGS &
 echo $! > "$DIR/pids/boot"
 
 SSH_TIMEOUT=${SUBHURD_SSH_TIMEOUT:-120}
-# Poll until sshd answers.
+# Poll until sshd ANSWERS (reads its banner), not merely accepts a
+# connect.  A fresh child's sshd starts tens of seconds after boot
+# (the hook runs ssh-keygen -A before launching it, and the rc2
+# service sshd starts later still), and a bare connect succeeds
+# against the splice/relay listener long before any banner: add
+# used to return "ready" inside that window and the caller's first
+# login hit the not-yet-listening sshd ("connection timed out
+# during banner exchange") until it healed itself a minute later.
+# Reading the banner (like subhurd-status) waits out the window.
+# Nested children answer over their recorded splice port (the
+# chain installed above); the parent-ssh banner probe is the belt
+# (its fabric IP is otherwise unroutable here).
+if [ -n "$PARENT" ]; then
+  for i in $(seq 1 "$SSH_TIMEOUT"); do
+    if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+      echo "ssh -p $PORT localhost (nested under $PARENT, depth $DEPTH)"
+      exit 0
+    fi
+    if timeout 15 ssh -i "$PARENT_KEY" -p "$PARENT_PORT" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1 \
+        "timeout 5 bash -c \"exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 3 line <&3; case \\\$line in SSH-*) exit 0;; *) exit 1;; esac\"" >/dev/null 2>&1; then
+      echo "$NAME nested under $PARENT (login from inside $PARENT: ssh root@$IP)"
+      exit 0
+    fi
+    sleep 2
+  done
+  echo "subhurd-add: $NAME sshd never answered (via parent $PARENT); run subhurd-del $NAME" >&2
+  exit 1
+fi
 for i in $(seq 1 "$SSH_TIMEOUT"); do
-  if timeout 2 bash -c "exec 3<>/dev/tcp/$IP/22" 2>/dev/null; then
+  if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null \
+     || timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
     echo "ssh -p $PORT localhost"
     exit 0
   fi

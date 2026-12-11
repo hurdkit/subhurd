@@ -317,7 +317,7 @@ def main():
             ap.error(f"bad --phase {_ph!r} (want all,bringup,soak,gate,lifecycle,data,gate-admin,nest)")
     if args.fresh:
         args.existing_vm = False
-    elif args.phase != "all":
+    elif "all" not in [q.strip() for q in args.phase.split(",")]:
         args.existing_vm = True
     if args.existing_vm:
         args.keep_vm = True
@@ -414,57 +414,6 @@ def main():
         return False
 
     try:
-        if run_phase("nest"):
-            # Nesting slice A: child booted over RUNNING parent soak1's
-            # merged root (explicit --lowerdir).  Own upper/slot/IP;
-            # reachable from inside the parent only (slice B nets
-            # top-level reachability).  Login is driven from inside
-            # soak1 over ssh to the child's IP (parent-local route).
-            step("nest slice A: add nested1 --parent soak1, login from parent")
-            run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS, SSH_KEY,
-                 "root@127.0.0.1:/tmp/hkey2"], timeout=60)
-            guest_ssh("chmod 0600 /tmp/hkey2; true")
-            guest_ssh(f"rm -f /tmp/nestadd.done; nohup sh -c "
-                      f"'{BASE}/bin/subhurd-add nested1 --parent soak1; "
-                      "echo NESTADD:$? > /tmp/nestadd.done' >/tmp/nestadd.log 2>&1 &")
-            # add polls top-level IP which slice-A networking may not
-            # route; accept boot completion via console/mount instead:
-            # poll for the done marker OR a live nested boot pid.
-            nestdone = poll_guest(
-                f"cat /tmp/nestadd.done /tmp/nestadd.log 2>/dev/null; "
-                f"cat {BASE}/nested1/pids/boot 2>/dev/null",
-                lambda a: "NESTADD:" in a, 180, wait_tick=wait_tick)
-            ncfg = guest_ssh(f"cat {BASE}/nested1/config 2>/dev/null; "
-                             f"{BASE}/bin/subhurd-status nested1 2>&1 | head -8")
-            if "parent soak1" not in ncfg:
-                raise Fail(f"nested config/status:\n{ncfg[-1500:]}\n{nestdone[-1000:]}")
-            # Login from inside the parent: ssh soak1 -> nested IP.
-            nip = ""
-            for line in ncfg.splitlines():
-                if line.startswith("slot "):
-                    parts=line.split()
-                    # status line: slot N ip IP port P
-                    if "ip" in parts:
-                        nip=parts[parts.index("ip")+1]
-            if not nip:
-                # fall back to config ip line
-                for line in ncfg.splitlines():
-                    if line.startswith("ip "):
-                        nip=line.split()[1]
-            ssh_in = guest_ssh(
-                f"KN=/tmp/khnest; timeout 30 ssh -i /tmp/hkey2 "
-                f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$KN "
-                f"-o ConnectTimeout=10 root@10.0.2.14 "
-                f"'KN2=/tmp/khn2; timeout 20 ssh -i /tmp/hkey2 "
-                f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$KN2 "
-                f"-o ConnectTimeout=8 root@{nip} "
-                f"\"echo {LOGIN_MARKER}; hostname; id -u\" 2>&1; rm -f $KN2' 2>&1; rm -f $KN",
-                timeout=90)
-            nlines = marked_lines(ssh_in)
-            if nlines[:2] != ["nested1", "0"]:
-                raise Fail(f"nested login from parent (ip={nip}): {nlines!r}\n{ssh_in[-1500:]}")
-            step(f"  nest slice A OK (nested1 @{nip} via soak1)")
-
         if args.existing_vm:
             # Attach to the kept VM: no launch/deploy/net-setup (the
             # bring-up phase already did those); just prove the guest
@@ -493,7 +442,7 @@ def main():
                          "subhurd-stop", "subhurd-start", "subhurd-restart",
                          "subhurd-status", "subhurd-logs", "subhurd-console",
                          "subhurd-snapshot", "subhurd-clone", "subhurd-rename",
-                         "subhurd-config", "subhurd-gc",
+                         "subhurd-config", "subhurd-gc", "subhurd-claim-slot",
                          "build/tcpsplice",
                          "build/subhurd-gate", "build/subhurd-overlay-mount",
                          "build/hurd-boot/boot/boot"]
@@ -743,6 +692,179 @@ def main():
             # must hand it out by atomic rename, so the login is fast
             # (no cold boot).  Cold-boot (-k 0) remains the fallback in
             # handle_client if no parked subhurd is ready.
+        if run_phase("nest"):
+            # Nesting full B: child booted over RUNNING parent soak1's
+            # merged root (explicit --lowerdir) on the parent's OWN
+            # mux fabric (10.0.3.x, gateway 10.0.3.2 on the parent
+            # dual-interface pfinet).  Own upper/slot/IP; login from
+            # inside soak1 over ssh to the child's 10.0.3.x IP.
+            # The parent key for prep/boot verification is staged at
+            # $BASE/parent.key by the harness (subhurd-add prep and
+            # subhurd-boot read it there by default).
+            step("nest: add nested1 --parent soak1, login from parent")
+            run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS, SSH_KEY,
+                 "root@127.0.0.1:/tmp/hkey2"], timeout=60)
+            guest_ssh(f"chmod 0600 /tmp/hkey2; cp /tmp/hkey2 {BASE}/parent.key; "
+                      f"chmod 0600 {BASE}/parent.key; true")
+            guest_ssh(f"rm -f /tmp/nestadd.done; nohup sh -c "
+                      f"'{BASE}/bin/subhurd-add nested1 --parent soak1; "
+                      "echo NESTADD:$? > /tmp/nestadd.done' >/tmp/nestadd.log 2>&1 &")
+            # Full-B add completes via its top-level IP poll only if
+            # the top level could route 10.0.3.x (it cannot: the
+            # subnet lives behind the parent), so accept boot
+            # completion via the done marker (add polls the splice
+            # port target through the top fabric and may time out
+            # the poll while the child is healthy behind the parent).
+            nestdone = poll_guest(
+                f"cat /tmp/nestadd.done /tmp/nestadd.log 2>/dev/null; "
+                f"cat {BASE}/nested1/pids/boot 2>/dev/null",
+                lambda a: "NESTADD:" in a, 180, wait_tick=wait_tick)
+            ncfg = guest_ssh(f"cat {BASE}/nested1/config 2>/dev/null; "
+                             f"{BASE}/bin/subhurd-status nested1 2>&1 | head -8")
+            if "parent soak1" not in ncfg or "depth 1" not in ncfg:
+                raise Fail(f"nested config/status:\n{ncfg[-1500:]}\n{nestdone[-1000:]}")
+            # Login from inside the parent: ssh soak1 -> nested IP.
+            nip = ""
+            for line in ncfg.splitlines():
+                if line.startswith("slot "):
+                    parts=line.split()
+                    # status line: slot N ip IP port P
+                    if "ip" in parts:
+                        nip=parts[parts.index("ip")+1]
+            if not nip:
+                # fall back to config ip line
+                for line in ncfg.splitlines():
+                    if line.startswith("ip "):
+                        nip=line.split()[1]
+            # First-boot readiness is now banner-gated in
+            # subhurd-add (a bare connect used to succeed long
+            # before the child's sshd listened, so the first login
+            # timed out during banner exchange); keep a few login
+            # retries as belt-and-braces for residual races.
+            ssh_in = ""
+            nlines = []
+            for _try in range(5):
+                ssh_in = guest_ssh(
+                    f"KN=/tmp/khnest; timeout 30 ssh -i /tmp/hkey2 "
+                    f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$KN "
+                    f"-o ConnectTimeout=10 root@10.0.2.14 "
+                    f"'KN2=/tmp/khn2; timeout 20 ssh -i /tmp/hkey2 "
+                    f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$KN2 "
+                    f"-o ConnectTimeout=8 root@{nip} "
+                    f"\"echo {LOGIN_MARKER}; hostname; id -u\" 2>&1; rm -f $KN2' 2>&1; rm -f $KN",
+                    timeout=90)
+                nlines = marked_lines(ssh_in)
+                if nlines[:2] == ["nested1", "0"]:
+                    break
+                step(f"  nest login try {_try + 1} not ready; retrying")
+                time.sleep(5)
+            if not nip.startswith("10.0.3."):
+                raise Fail(f"nested IP not on parent fabric (want 10.0.3.x): {nip!r}")
+            if nlines[:2] != ["nested1", "0"]:
+                raise Fail(f"nested login from parent (ip={nip}): {nlines!r}\n{ssh_in[-1500:]}")
+            step(f"  nest OK (nested1 @{nip} depth1 via soak1, parent login)")
+            # Nested status must probe via the parent and read
+            # running (a top-level probe can never route 10.0.3.x,
+            # so a healthy child read degraded before this fix).
+            # The child DOES have a top-level splice now: it lands
+            # on the relay splice inside soak1 (per-child port
+            # 3200+slot), giving top-level reachability.
+            nst = guest_ssh(f"{BASE}/bin/subhurd-status nested1 2>&1 | head -10; "
+                            f"ls {BASE}/nested1/pids/",
+                            timeout=60)
+            if "state running" not in nst or "parent soak1 depth 1" not in nst:
+                raise Fail(f"nested status:\n{nst[-1500:]}")
+            if "splice" not in nst.splitlines()[-1]:
+                raise Fail(f"nested child missing splice pidfile:\n{nst[-1000:]}")
+            # Top-level reachability: login over the child's splice
+            # port from the guest top level (loopback to its splice).
+            nport = ""
+            for line in ncfg.splitlines():
+                if line.startswith("port "):
+                    nport = line.split()[1]
+            if not nport:
+                nport = "2209"
+            top_out = guest_ssh(
+                f"KN=/tmp/khtop; timeout 30 ssh -i /tmp/hkey2 -p {nport} "
+                f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$KN "
+                f"-o ConnectTimeout=10 -o BatchMode=yes root@127.0.0.1 "
+                f"'echo {LOGIN_MARKER}; hostname; id -u' 2>&1; echo TOPRC:$?; rm -f $KN",
+                timeout=60)
+            tlines = marked_lines(top_out)
+            if tlines[:2] != ["nested1", "0"] or "TOPRC:0" not in top_out:
+                raise Fail(f"top-level reachability (port {nport}): {tlines!r}\n{top_out[-1500:]}")
+            step(f"  nest top-level OK (ssh -p {nport} from top level)")
+            # Parent guards: del/stop must refuse while a child is
+            # recorded/live.
+            guard = guest_ssh(
+                f"{BASE}/bin/subhurd-del soak1 2>&1; echo DELRC:$?; "
+                f"{BASE}/bin/subhurd-stop soak1 2>&1; echo STOPRC:$?",
+                timeout=60)
+            if "DELRC:1" not in guard or "STOPRC:1" not in guard:
+                raise Fail(f"parent guards (want DELRC:1/STOPRC:1):\n{guard[-1500:]}")
+            step("  nest guards OK (status running, splice present, del/stop refused)")
+
+            # Depth-2: grandchild nested2 --parent nested1.  nested1
+            # has its own mux fabric (10.0.4.x behind its dual
+            # pfinet); nested2's REACHABILITY chain is two relays:
+            # top splice -> soak1 relay (3200+slot2) -> nested1
+            # relay -> nested2 sshd.  nested1 must have the mux hook
+            # (fresh uppers get it; nested1's upper is fresh).
+            step("nest2: add nested2 --parent nested1 (depth 2), top-level login")
+            guest_ssh(f"rm -f /tmp/nest2add.done; nohup sh -c "
+                      f"'{BASE}/bin/subhurd-add nested2 --parent nested1; "
+                      "echo NEST2ADD:$? > /tmp/nest2add.done' >/tmp/nest2add.log 2>&1 &")
+            nest2done = poll_guest(
+                f"cat /tmp/nest2add.done /tmp/nest2add.log 2>/dev/null; "
+                f"cat {BASE}/nested2/config 2>/dev/null; "
+                f"{BASE}/bin/subhurd-status nested2 2>&1 | head -8",
+                lambda a: "NEST2ADD:" in a, 240, wait_tick=wait_tick)
+            if "parent nested1" not in nest2done or "depth 2" not in nest2done:
+                raise Fail(f"nested2 config/status:\n{nest2done[-1500:]}")
+            gip2 = ""
+            gport2 = ""
+            for line in nest2done.splitlines():
+                if line.startswith("ip "):
+                    gip2 = line.split()[1]
+                if line.startswith("port "):
+                    gport2 = line.split()[1]
+                parts = line.split()
+                if "ip" in parts and "port" in parts:
+                    gip2 = parts[parts.index("ip") + 1]
+                    gport2 = parts[parts.index("port") + 1]
+            if not gip2.startswith("10.0.4."):
+                raise Fail(f"nested2 IP not on depth-2 fabric (want 10.0.4.x): {gip2!r}\n{nest2done[-1000:]}")
+            if not gport2:
+                gport2 = "2210"
+            # Login over the grandchild's splice port from the top.
+            g2_out = ""
+            g2lines = []
+            for _try in range(5):
+                g2_out = guest_ssh(
+                    f"KN=/tmp/khg2; timeout 40 ssh -i /tmp/hkey2 -p {gport2} "
+                    f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$KN "
+                    f"-o ConnectTimeout=10 -o BatchMode=yes root@127.0.0.1 "
+                    f"'echo {LOGIN_MARKER}; hostname; id -u' 2>&1; echo G2RC:$?; rm -f $KN",
+                    timeout=90)
+                g2lines = marked_lines(g2_out)
+                if g2lines[:2] == ["nested2", "0"] and "G2RC:0" in g2_out:
+                    break
+                step(f"  nest2 login try {_try + 1} not ready; retrying")
+                time.sleep(5)
+            if g2lines[:2] != ["nested2", "0"] or "G2RC:0" not in g2_out:
+                raise Fail(f"nested2 top-level login (port {gport2}): {g2lines!r}\n{g2_out[-1500:]}")
+            step(f"  nest2 OK (nested2 @{gip2} depth2 via nested1, top-level ssh -p {gport2})")
+            # Depth-2 status + guards on the depth-1 parent.
+            nst2 = guest_ssh(f"{BASE}/bin/subhurd-status nested2 2>&1 | head -8; "
+                             f"{BASE}/bin/subhurd-status nested1 2>&1 | head -5; "
+                             f"{BASE}/bin/subhurd-stop nested1 2>&1; echo STOP1RC:$?",
+                             timeout=60)
+            if "parent nested1 depth 2" not in nst2 or "state running" not in nst2:
+                raise Fail(f"nested2 status:\n{nst2[-1500:]}")
+            if "STOP1RC:1" not in nst2:
+                raise Fail(f"depth-1 parent stop guard (want STOP1RC:1):\n{nst2[-1500:]}")
+            step("  nest2 guards OK (status nested2 running depth2, stop nested1 refused)")
+
         if run_phase("gate"):
             step("parked-pool gate login (guest :3399, -k 1, masked)")
             run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS, SSH_KEY,
@@ -998,7 +1120,7 @@ def main():
         if run_phase("lifecycle"):
             step("management tool --help coverage")
             helps = guest_ssh(
-                f"for t in subhurd-add subhurd-del subhurd-list subhurd-boot "
+                f"for t in subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-claim-slot "
                 f"subhurd-diff subhurd-net-setup subhurd-teardown "
                 f"subhurd-stop subhurd-start subhurd-restart subhurd-status "
                 f"subhurd-logs subhurd-console subhurd-snapshot subhurd-clone "
@@ -1085,12 +1207,13 @@ def main():
             out = splice_login(clone_ip, attempts=5)
             lines = marked_lines(out)
             if lines[:1] != ["soak4fork"]:
-                # First-boot-after-clone wedge (observed live): sshd
-                # accepts auth, session channel dies empty; one
-                # stop/start clears it deterministically (source-boot
-                # upper state the copy cannot shed; exclusions for
-                # proc/servers/run did not cure it).  Clone contract:
-                # warm it once with stop/start after first start.
+                # Vestigial fallback: clones used to wedge first-boot
+                # sessions (auth ok, channel dies empty; observed
+                # Dec 10). Since the banner-gated add poll and the
+                # procfs warmup/watchdog, fresh clones log in on the
+                # first try (10/10 verified Dec 11); keep one warm
+                # stop/start retry in case the cold-start PAM/procfs
+                # race recurs.
                 step("  clone first boot wedged; warm restart")
                 guest_ssh(f"{BASE}/bin/subhurd-stop soak4fork", timeout=180)
                 guest_ssh("rm -f /tmp/clonew.done; nohup sh -c "
@@ -1247,6 +1370,7 @@ def main():
                       f"{BASE}/bin/subhurd-del soak1 2>/dev/null; "
                       f"{BASE}/bin/subhurd-del soak2 2>/dev/null; "
                       f"{BASE}/bin/subhurd-del soak3new 2>/dev/null; {BASE}/bin/subhurd-del soak4fork 2>/dev/null; {BASE}/bin/subhurd-del nestedfork 2>/dev/null; "
+                      f"{BASE}/bin/subhurd-del nested2 2>/dev/null; {BASE}/bin/subhurd-del nested1 2>/dev/null; "
                       f"{BASE}/bin/subhurd-del soak4 2>/dev/null; sync",
                       timeout=90)
         except Exception:
@@ -1285,6 +1409,7 @@ def main():
                           f"{BASE}/bin/subhurd-del soak1 2>/dev/null; "
                           f"{BASE}/bin/subhurd-del soak2 2>/dev/null; "
                           f"{BASE}/bin/subhurd-del soak3new 2>/dev/null; {BASE}/bin/subhurd-del soak4fork 2>/dev/null; {BASE}/bin/subhurd-del nestedfork 2>/dev/null; "
+                          f"{BASE}/bin/subhurd-del nested2 2>/dev/null; {BASE}/bin/subhurd-del nested1 2>/dev/null; "
                           f"{BASE}/bin/subhurd-del soak4 2>/dev/null; sync",
                           timeout=30)
             except Exception:

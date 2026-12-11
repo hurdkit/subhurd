@@ -46,6 +46,17 @@ SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
 IP=$(awk '/^ip /{print $2}' "$DIR/config")
 PORT=$(awk '/^port /{print $2}' "$DIR/config")
 MODE=$(awk '/^mode /{print $2}' "$DIR/config")
+PARENT_REC=$(awk '/^parent /{print $2}' "$DIR/config")
+DEPTH=$(awk '/^depth /{print $2}' "$DIR/config")
+case "$DEPTH" in ''|*[!0-9]*) DEPTH=0 ;; esac
+# Nested children (depth>=1) live behind the parent mux: the top
+# level cannot route to their IP directly, so the banner probe
+# goes over the recorded splice port (their relay chain back to
+# the top-level splice), with the parent-ssh probe as a fallback.
+IS_NESTED=
+if [ "$DEPTH" -ge 1 ] || { [ -n "$PARENT_REC" ] && [ "$PARENT_REC" != top ]; }; then
+  IS_NESTED=1
+fi
 
 pid_live () { # pidfile: echo live/dead/none
   if [ -f "$1" ]; then
@@ -63,10 +74,28 @@ SPLICE_STATE=$(pid_live "$DIR/pids/splice")
 OVERLAY_STATE=$(pid_live "$DIR/pids/overlay")
 
 # sshd banner probe (bounded): only meaningful when boot is live.
+# Every subhurd answers over its recorded splice port (nested
+# children via their relay chain back to the top-level splice), so
+# the uniform top-fabric probe covers all depths.  The parent-ssh
+# probe is kept for nested children as a belt (a missing key or
+# broken chain reads down, never a false running).
 SSHD=down
 if [ "$BOOT_STATE" = live ] && [ -n "${IP:-}" ]; then
-  if timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+  if [ -n "$PORT" ] && timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
     SSHD=up
+  elif timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+    SSHD=up
+  elif [ -n "$IS_NESTED" ]; then
+    PARENT_KEY=${SUBHURD_PARENT_KEY:-$BASE/parent.key}
+    PARENT_PORT=$(awk '/^port /{print $2}' "$BASE/$PARENT_REC/config" 2>/dev/null)
+    if [ -n "$PARENT_PORT" ] && [ -r "$PARENT_KEY" ]; then
+      if timeout 15 ssh -i "$PARENT_KEY" -p "$PARENT_PORT" \
+          -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1 \
+          "timeout 5 bash -c \"exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 3 line <&3; case \\\$line in SSH-*) exit 0;; *) exit 1;; esac\"" >/dev/null 2>&1; then
+        SSHD=up
+      fi
+    fi
   fi
 fi
 
@@ -92,6 +121,9 @@ printf 'name %s\n' "$NAME"
 printf 'state %s\n' "$STATE"
 printf 'mode %s\n' "${MODE:-unknown}"
 printf 'slot %s ip %s port %s\n' "${SLOT:-?}" "${IP:-?}" "${PORT:-?}"
+if [ -n "$IS_NESTED" ]; then
+  printf 'parent %s depth %s (nested; ssh -p %s localhost)\n' "$PARENT_REC" "$DEPTH" "${PORT:-?}"
+fi
 printf 'boot %s splice %s overlay %s sshd %s\n' "$BOOT_STATE" "$SPLICE_STATE" "$OVERLAY_STATE" "$SSHD"
 printf 'upper-kib %s\n' "$KIB"
 if [ -f "$DIR/stopped" ]; then

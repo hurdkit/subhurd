@@ -34,9 +34,12 @@ set -e
 usage () {
     cat <<'EOF'
 usage: subhurd-boot NAME SLOT IP [--mask-file=PATH] [--lowerdir=PATH]
+       [--parent=NAME] [--parent-ip=IP]
 Boot NAME on SLOT with guest IP: start-or-reuse its overlay mount,
 generate the boot script, exec `boot` (console to console.log).
 --lowerdir=PATH nests NAME over PATH (default: TOP LEVEL root /).
+--parent/--parent-ip bind a nested child's eth0 to PARENT's mux
+vdev SLOT (parent must already route 10.0.3.2 to that vdev).
 Internal: subhurd-add/gate call this; nested adds pass --lowerdir.
 EOF
 }
@@ -48,18 +51,21 @@ SLOT=$2
 IP=$3
 MASK_FILE=${SUBHURD_MASK_FILE:-}
 LOWERDIR=${SUBHURD_LOWERDIR:-}
-case "${4:-}" in
-    --mask-file=*) MASK_FILE=${4#--mask-file=} ;;
-    --lowerdir=*) LOWERDIR=${4#--lowerdir=} ;;
-    '') ;;
-    *) usage >&2; exit 2 ;;
-esac
-case "${5:-}" in
-    --mask-file=*) MASK_FILE=${5#--mask-file=} ;;
-    --lowerdir=*) LOWERDIR=${5#--lowerdir=} ;;
-    '') ;;
-    *) usage >&2; exit 2 ;;
-esac
+GATEWAY=${SUBHURD_GATEWAY:-}
+PARENT=${SUBHURD_PARENT:-}
+PARENT_IP=${SUBHURD_PARENT_IP:-}
+for _opt in "${4:-}" "${5:-}" "${6:-}" "${7:-}"; do
+    case "$_opt" in
+        --mask-file=*) MASK_FILE=${_opt#--mask-file=} ;;
+        --lowerdir=*) LOWERDIR=${_opt#--lowerdir=} ;;
+        --gateway=*) GATEWAY=${_opt#--gateway=} ;;
+        --parent=*) PARENT=${_opt#--parent=} ;;
+        --parent-ip=*) PARENT_IP=${_opt#--parent-ip=} ;;
+        '') ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+unset _opt
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
 BOOTSTRAP=${SUBHURD_BOOTSTRAP:-$BASE/bootstrap.img}
@@ -78,6 +84,26 @@ esac
 case "$IP" in
   ''|*[!0-9.]*) echo "subhurd-boot: bad IP: $IP" >&2; exit 2 ;;
 esac
+case "$GATEWAY" in
+  ''|*[!0-9.]*) [ -n "$GATEWAY" ] && { echo "subhurd-boot: bad GATEWAY: $GATEWAY" >&2; exit 2; } ;;
+esac
+case "$PARENT" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-)
+    [ -n "$PARENT" ] && { echo "subhurd-boot: bad --parent: $PARENT" >&2; exit 2; } ;;
+esac
+case "$PARENT_IP" in
+  ''|*[!0-9.]*) [ -n "$PARENT_IP" ] && { echo "subhurd-boot: bad --parent-ip: $PARENT_IP" >&2; exit 2; } ;;
+esac
+# Nested (full B): --lowerdir and --parent travel together, and the
+# parent address is required to verify the parent's nested route.
+# A nested boot without them would silently bind the top fabric and
+# strand the child on an unreachable subnet, so refuse it here.
+if [ -n "$LOWERDIR" ]; then
+    [ -n "$PARENT" ] || { echo "subhurd-boot: --lowerdir given without --parent" >&2; exit 2; }
+    [ -n "$PARENT_IP" ] || { echo "subhurd-boot: --lowerdir given without --parent-ip" >&2; exit 2; }
+else
+    [ -z "$PARENT" ] || { echo "subhurd-boot: --parent given without --lowerdir" >&2; exit 2; }
+fi
 
 # The overlay translator must exist: fail loudly at mount time, not
 # with a child booted on a dead root.  The launcher checks
@@ -129,17 +155,21 @@ if [ -n "$MASK_FILE" ]; then
     esac
     MASKARG="--mask-file=$MASK_FILE"
 fi
+GWARG=
+[ -n "$GATEWAY" ] && GWARG="--gateway=$GATEWAY"
 sed -e 's|\${subhurd\.name}|'"$NAME"'|g' \
     -e 's|\${subhurd\.ip}|'"$IP"'|g' \
     -e 's|\${subhurd\.mask}|'"$MASKARG"'|g' \
+    -e 's|\${subhurd\.gateway}|'"$GWARG"'|g' \
     "$BASE/subhurd.boot" > "$BOOTSCRIPT" || exit 1
 grep -q '${subhurd\.' "$BOOTSCRIPT" && {
     echo "subhurd-boot: template variables not substituted in $BOOTSCRIPT" >&2
     exit 1
 }
 
-# --file-root resolves the overlay root in THIS (top-level)
-# namespace and hands a send right to the bootstrap fs; the script
+# --file-root resolves the overlay root in THIS namespace (top
+# level, or the parent overlay root for nested chrooted boots)
+# and hands a send right to the bootstrap fs; the script
 # line forwards it to pid 1 as --subhurd-root-port.  The bootstrap
 # image is boot's own DEVICE (-T file); the child opens it via
 # -T device ${root-device} in the script line.  -f eth0 gives the
@@ -160,8 +190,38 @@ grep -q '${subhurd\.' "$BOOTSCRIPT" && {
 # not to boot's stdin, and tails this log for the live view.
 mkdir -p "$BASE/$NAME"
 CONSOLE_LOG=$BASE/$NAME/console.log
+# Nested boots (LOWERDIR set, full B): boot still runs in the top
+# level, but the child's eth0 binds PARENT's mux vdev SLOT instead
+# of a top fabric slot.  The -f path is resolved by boot under ITS
+# OWN crdir (top level).  Through-the-mount traversal of the
+# parent's /dev/eth0m works when the mux translator is already
+# active (the runsystem hook installs it child-citizen at parent
+# boot; verified live with rpctrace -- the earlier fetch-root hang
+# was the pre-hook overlay state where the translator node had no
+# active server).  The rule is uniform at every depth: the -f
+# device is the PARENT's own mount at the top level
+# ($MNT_ROOT/<parent>/dev/eth0m/<slot>), because every overlay
+# mount lives at the top level regardless of its lower chain --
+# a grandchild binds its parent's mux vdev the same way a child
+# binds its parent's.
+# active server).  So the nested boot stays a plain top-level boot
+# whose -f resolves $MNT_ROOT/$PARENT/dev/eth0m/<SLOT> through the
+# parent overlay, and --file-root resolves the child's own mount
+# at the top level (resolving it inside the parent yields an empty
+# dir there -- the mount lives only at the top level -- which
+# boots a child with an empty root; observed live, hence this
+# design).  subhurd-add prep installs the 10.0.3.2 address in the
+# parent before this point; verify the parent mux is reachable
+# through the mount before booting, so a parent without the mux
+# (pre-full-B upper) fails loudly instead of stranding a child.
+ETH0_FILE=/dev/eth0m/$SLOT
+if [ -n "$PARENT" ]; then
+    ETH0_FILE=$MNT_ROOT/$PARENT/dev/eth0m/$SLOT
+    timeout 10 ls "$MNT_ROOT/$PARENT/dev/eth0m/" >/dev/null 2>&1 || {
+        echo "subhurd-boot: parent $PARENT mux not reachable at $ETH0_FILE (parent booted pre-full-B? recreate its upper with subhurd-del/subhurd-add to gain the mux hook)" >&2; exit 1; }
+fi
 exec "$BASE/bin/boot" --file-root="$MOUNT" --boot-script "$BOOTSCRIPT" \
-     -f eth0=/dev/eth0m/$SLOT \
+     -f eth0=$ETH0_FILE \
      -c "root=pseudo-root subhurd.name=$NAME subhurd.ip=$IP" \
      -T file "$BOOTSTRAP" \
      < /dev/console >> "$CONSOLE_LOG" 2>&1

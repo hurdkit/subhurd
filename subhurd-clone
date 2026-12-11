@@ -74,31 +74,9 @@ NEWDIR=$BASE/$NEW
 [ ! -e "$NEWDIR" ] || { echo "subhurd-clone: $NEW already exists (subhurd-del it first, or pick another name)" >&2; exit 1; }
 [ ! -e "$STORE/upper/$NEW" ] || { echo "subhurd-clone: upper for $NEW already exists; refusing to overwrite" >&2; exit 1; }
 
-# Claim the lowest free slot the same way subhurd-add does (mkdir
-# atomic; skip slot 5 = top-level IP; reclaim a dead owner's slot).
-MAXSLOTS=${SUBHURD_MAXSLOTS:-63}
-case "$MAXSLOTS" in
-  ''|*[!0-9]*) echo "subhurd-clone: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2 ;;
-esac
-SLOT=
-for i in $(seq 1 "$MAXSLOTS"); do
-  [ "$i" = 5 ] && continue
-  if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; break; fi
-  for d in "$BASE"/*/; do
-    [ -f "$d/config" ] || continue
-    oslot=$(awk '/^slot /{print $2}' "$d/config")
-    [ "$oslot" = "$i" ] || continue
-    if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot" 2>/dev/null)" 2>/dev/null; then
-      break
-    fi
-    [ -f "$d/stopped" ] && break
-    rmdir "$BASE/.slots/$i" 2>/dev/null || true
-    if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; fi
-    break
-  done
-  [ -n "$SLOT" ] && break
-done
-[ -n "$SLOT" ] || { echo "subhurd-clone: no free slots (1..$MAXSLOTS exhausted)" >&2; exit 1; }
+# Claim the lowest free slot via the shared helper (same rules as add).
+SLOT=$("$BASE/bin/subhurd-claim-slot") || exit 1
+
 
 IP=10.0.2.$((SLOT + 10))
 PORT=$((2200 + SLOT))

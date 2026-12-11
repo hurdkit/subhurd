@@ -39,6 +39,8 @@ exit 0
 EOS
 export SUBHURD_TEARDOWN_LOG=$T/teardown.log
 : > "$SUBHURD_TEARDOWN_LOG"
+cp "$ROOT/subhurd-claim-slot" "$SUBHURD_BASE/bin/subhurd-claim-slot"
+chmod +x "$SUBHURD_BASE/bin/subhurd-claim-slot"
 chmod +x "$SUBHURD_BASE/bin/subhurd-teardown"
 cp "$ROOT/subhurd-teardown" "$SUBHURD_BASE/bin/subhurd-teardown.real" 2>/dev/null || true
 # Lifecycle tools call $BASE/bin/subhurd-teardown; the stub above
@@ -69,7 +71,7 @@ for s in subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
 done
 
 # --- name validation -------------------------------------------------
-mksub demo 1 10.0.2.11 2201 demo-host
+mksub demo 1 10.0.2.11 23901 demo-host
 expect_rc 2 "status bad NAME traversal" bash "$ROOT/subhurd-status" '../etc'
 expect_rc 2 "stop bad NAME" bash "$ROOT/subhurd-stop" 'a/b'
 expect_rc 1 "status missing NAME" bash "$ROOT/subhurd-status" nosuch
@@ -113,8 +115,8 @@ expect_rc 1 "start refuses eph" bash "$ROOT/subhurd-start" eph-x
 
 # --- config editing ----------------------------------------------------
 echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
-bash "$ROOT/subhurd-config" demo port=2210 >/dev/null
-grep -q '^port 2210' "$SUBHURD_BASE/demo/config" && echo "ok: config port edit" || { echo "FAIL: config port"; FAILURES=$((FAILURES+1)); }
+bash "$ROOT/subhurd-config" demo port=23910 >/dev/null
+grep -q '^port 23910' "$SUBHURD_BASE/demo/config" && echo "ok: config port edit" || { echo "FAIL: config port"; FAILURES=$((FAILURES+1)); }
 bash "$ROOT/subhurd-config" demo slot=9 >/dev/null
 grep -q '^slot 9' "$SUBHURD_BASE/demo/config" && grep -q '^mux eth0m/9' "$SUBHURD_BASE/demo/config" \
   && [ -d "$SUBHURD_BASE/.slots/9" ] && [ ! -d "$SUBHURD_BASE/.slots/1" ] \
@@ -192,6 +194,102 @@ bash "$ROOT/subhurd-gc" >/dev/null
   && echo "ok: gc removes eph/orphan-upper/slot" || { echo "FAIL: gc sweep"; FAILURES=$((FAILURES+1)); }
 # persistent demo (dead boot, no stopped marker after config edits?) must survive gc
 [ -d "$SUBHURD_BASE/demo" ] && echo "ok: gc keeps persistent" || { echo "FAIL: gc deleted persistent"; FAILURES=$((FAILURES+1)); }
+
+# --- nesting full B addressing (source-level contract) ------------------
+# Nested adds derive 10.0.(2+depth).(slot+10) on the parent mux
+# while top-level stays 10.0.2.*; gateway derives from the /24 in
+# subhurd-init (.x -> .2).  The parent mux + dual-interface pfinet
+# live in the runsystem hook (eth0m bridged to /dev/eth0, second
+# pfinet device /dev/eth0m/0); prep addresses vdev 0 only and
+# verifies by reading back (never an eth0:0 alias on the live
+# parent pfinet, which wedges).
+grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/subhurd-add" \
+  && echo "ok: nested IP derives fabric from depth" || { echo "FAIL: nested fabric derivation missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'IP=10\.0\.\$FABRIC3\.\$((SLOT + 10))' "$ROOT/subhurd-add" \
+  && echo "ok: nested IP on parent fabric in add" || { echo "FAIL: nested IP derivation missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'IP is not on this child' "$ROOT/subhurd-add" \
+  && echo "ok: --ip validated against fabric" || { echo "FAIL: --ip fabric validation missing"; FAILURES=$((FAILURES+1)); }
+# Top-level (depth 0) fabric is 10.0.2 via FABRIC3=2+0 above.
+grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/subhurd-add" \
+  && grep -q 'IP=10\.0\.\$FABRIC3' "$ROOT/subhurd-add" \
+  && echo "ok: top-level IP derivation kept (depth 0 fabric)" || { echo "FAIL: top-level IP derivation missing"; FAILURES=$((FAILURES+1)); }
+! grep -q 'ifconfig eth0:0' "$ROOT/subhurd-add" "$ROOT/subhurd-boot" \
+  && echo "ok: no parent-pfinet aliasing (wedged parents observed)" || { echo "FAIL: parent aliasing reintroduced"; FAILURES=$((FAILURES+1)); }
+grep -q 'default_gateway' "$ROOT/subhurd-init.c" \
+  && echo "ok: gateway derived from /24 in init" || { echo "FAIL: gateway derivation missing"; FAILURES=$((FAILURES+1)); }
+grep -q -- '--interface=/dev/eth0m/0' "$ROOT/hooks/runsystem.sh" \
+  && echo "ok: dual-interface pfinet in hook" || { echo "FAIL: dual pfinet missing from hook"; FAILURES=$((FAILURES+1)); }
+grep -q 'eth-multiplexer --interface=/dev/eth0' "$ROOT/hooks/runsystem.sh" \
+  && echo "ok: parent mux in hook" || { echo "FAIL: parent mux missing from hook"; FAILURES=$((FAILURES+1)); }
+grep -q 'dev/eth0m/\$SLOT' "$ROOT/subhurd-boot" \
+  && echo "ok: nested -f binds parent vdev" || { echo "FAIL: nested -f binding missing"; FAILURES=$((FAILURES+1)); }
+# Depth-2 + top-level reachability: depth cap 3 (not stopped at 1),
+# per-child relay splices chained through ancestors, uniform splice
+# already-running fast path for nested records.
+grep -q 'PDEPTH0 + 1.*-le 3' "$ROOT/subhurd-add" \
+  && echo "ok: depth cap 3 in add" || { echo "FAIL: depth cap missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'RPORT=\$((3200 + SLOT))' "$ROOT/subhurd-add" \
+  && echo "ok: per-child relay port in add" || { echo "FAIL: relay port missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'RELAY_OK' "$ROOT/subhurd-add" \
+  && echo "ok: relay install+verify in add" || { echo "FAIL: relay install missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'tcpsplice -l 0\.0\.0\.0:\$PORT' "$ROOT/subhurd-add" \
+  && echo "ok: nested top-level splice present" || { echo "FAIL: nested splice missing"; FAILURES=$((FAILURES+1)); }
+grep -q '3200 + SLOT' "$ROOT/subhurd-teardown" \
+  && echo "ok: relay reap by argv in teardown" || { echo "FAIL: relay reap missing"; FAILURES=$((FAILURES+1)); }
+grep -q '/dev/tcp/127\.0\.0\.1/\$PORT' "$ROOT/subhurd-status" \
+  && echo "ok: status probes splice port" || { echo "FAIL: status splice probe missing"; FAILURES=$((FAILURES+1)); }
+# First-boot readiness: add must wait for a real SSH banner, not a
+# bare connect (a connect succeeds against the splice long before
+# the child's sshd listens, so add returned "ready" and the first
+# login timed out during banner exchange).
+[ "$(grep -c 'read -r -t 2 line' "$ROOT/subhurd-add")" -ge 2 ] \
+  && echo "ok: add polls for banner, not bare connect" || { echo "FAIL: add banner poll missing"; FAILURES=$((FAILURES+1)); }
+grep -q -- '--lowerdir=' "$ROOT/subhurd-boot" \
+  && echo "ok: boot passes --lowerdir" || { echo "FAIL: boot lowerdir missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'span_start' "$ROOT/subhurd-init.c" \
+  && echo "ok: hook span replacement in init" || { echo "FAIL: hook span replacement missing"; FAILURES=$((FAILURES+1)); }
+
+# --- nesting lifecycle guards (behavioral, temp BASE) -------------------
+# A recorded parent with children: del/rename refuse outright;
+# stop refuses while a child is live; config refuses slot/ip edits
+# on the nested child.  Fixture: demo (top) <- nestedkid (depth 1).
+mkdir -p "$SUBHURD_BASE/nestedkid/pids" "$STORE/upper/nestedkid"
+printf 'name nestedkid\nslot 11\nip 10.0.3.21\nmux parent-eth0m/11\nport 2211\nmode persistent\ncreated 1\nparent demo\ndepth 1\ngateway 10.0.3.2\n' \
+  > "$SUBHURD_BASE/nestedkid/config"
+echo 999999 > "$SUBHURD_BASE/nestedkid/pids/boot"
+expect_rc 1 "del refuses parent" bash "$ROOT/subhurd-del" demo
+expect_rc 1 "rename refuses parent" bash "$ROOT/subhurd-rename" demo renamed0
+# stop refuses only while the child is live
+echo $$ > "$SUBHURD_BASE/nestedkid/pids/boot"
+expect_rc 1 "stop refuses parent of live child" bash "$ROOT/subhurd-stop" demo
+echo 999999 > "$SUBHURD_BASE/nestedkid/pids/boot"
+bash "$ROOT/subhurd-stop" demo >/dev/null \
+  && echo "ok: stop allows parent of dead child" || { echo "FAIL: stop dead-child parent"; FAILURES=$((FAILURES+1)); }
+# config: slot/ip refused on the nested child; port allowed
+expect_rc 1 "config refuses nested slot" bash "$ROOT/subhurd-config" nestedkid slot=12
+expect_rc 1 "config refuses nested ip" bash "$ROOT/subhurd-config" nestedkid ip=10.0.3.22
+bash "$ROOT/subhurd-config" nestedkid port=2212 >/dev/null \
+  && grep -q '^port 2212' "$SUBHURD_BASE/nestedkid/config" \
+  && echo "ok: config allows nested port edit" || { echo "FAIL: nested port edit"; FAILURES=$((FAILURES+1)); }
+# status/list show the parent relationship
+out=$(bash "$ROOT/subhurd-status" nestedkid)
+case "$out" in *"parent demo depth 1"*) echo "ok: status shows parent/depth";; *) echo "FAIL: status parent: $out"; FAILURES=$((FAILURES+1));; esac
+out=$(bash "$ROOT/subhurd-list")
+case "$out" in *PARENT*nestedkid*demo*) echo "ok: list shows parent column";; *) echo "FAIL: list parent: $out"; FAILURES=$((FAILURES+1));; esac
+
+# --- depth-2 fixture: grandkid (depth 2) under nestedkid ---------------
+mkdir -p "$SUBHURD_BASE/grandkid/pids" "$STORE/upper/grandkid"
+printf 'name grandkid\nslot 12\nip 10.0.4.22\nmux parent-eth0m/12\nport 2212\nmode persistent\ncreated 1\nparent nestedkid\ndepth 2\ngateway 10.0.4.2\n' \
+  > "$SUBHURD_BASE/grandkid/config"
+echo 999999 > "$SUBHURD_BASE/grandkid/pids/boot"
+expect_rc 1 "del refuses depth-1 parent of depth-2" bash "$ROOT/subhurd-del" nestedkid
+expect_rc 1 "rename refuses depth-1 parent" bash "$ROOT/subhurd-rename" nestedkid renamedk
+echo $$ > "$SUBHURD_BASE/grandkid/pids/boot"
+expect_rc 1 "stop refuses depth-1 parent of live grandchild" bash "$ROOT/subhurd-stop" nestedkid
+out=$(bash "$ROOT/subhurd-status" grandkid)
+case "$out" in *"parent nestedkid depth 2"*) echo "ok: status shows depth-2 parent";; *) echo "FAIL: status depth2: $out"; FAILURES=$((FAILURES+1));; esac
+out=$(bash "$ROOT/subhurd-list")
+case "$out" in *grandkid*nestedkid*) echo "ok: list shows depth-2 parent";; *) echo "FAIL: list depth2: $out"; FAILURES=$((FAILURES+1));; esac
 
 # --- logs/console ------------------------------------------------------------
 mkdir -p "$T/mnt/demo/var/log"

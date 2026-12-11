@@ -1,0 +1,78 @@
+#!/bin/bash
+# subhurd-claim-slot: claim the lowest free slot under $BASE/.slots
+# and print its number on stdout.  Shared by subhurd-add and
+# subhurd-clone (the loop previously existed in two drifted copies:
+# clone lacked the >=1 MAXSLOTS validation and add's stale comment
+# described the old splice+boot ownership test).
+#
+# mkdir is atomic, so two concurrent managers cannot take the same
+# slot.  Slot 5 maps to 10.0.2.15 (the top-level guest IP) and is
+# never allocated.  A taken slot is reclaimed only when its owner
+# is crashed: no live boot pid AND no stopped marker (a stopped
+# subhurd keeps its reservation; a live splice alone does not pin
+# the slot, matching subhurd-list's boot-liveness rule).
+#
+# Exit: 0 slot claimed (printed); 1 no free slot; 2 bad environment.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-claim-slot
+Claim the lowest free slot (SUBHURD_MAXSLOTS, default 63) and print
+its number.  Internal helper for subhurd-add/subhurd-clone.
+EOF
+}
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  '') ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+MAXSLOTS=${SUBHURD_MAXSLOTS:-63}
+case "$MAXSLOTS" in
+  ''|*[!0-9]*) echo "subhurd-claim-slot: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2 ;;
+esac
+[ "$MAXSLOTS" -ge 1 ] 2>/dev/null || { echo "subhurd-claim-slot: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2; }
+
+mkdir -p "$BASE/.slots" 2>/dev/null || true
+
+for i in $(seq 1 "$MAXSLOTS"); do
+  # Slot 5 maps to 10.0.2.15 (top-level guest IP): unreachable.
+  [ "$i" = 5 ] && continue
+  if mkdir "$BASE/.slots/$i" 2>/dev/null; then
+    echo "$i"
+    exit 0
+  fi
+  # Slot taken: reclaim it only from a crashed owner.
+  for d in "$BASE"/*/; do
+    [ -f "$d/config" ] || continue
+    oslot=$(awk '/^slot /{print $2}' "$d/config")
+    [ "$oslot" = "$i" ] || continue
+    if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot" 2>/dev/null)" 2>/dev/null; then
+      break
+    fi
+    # A deliberately stopped owner keeps its reservation.
+    [ -f "$d/stopped" ] && break
+    # A subhurd that is some child's recorded parent keeps its slot:
+    # reclaiming it would orphan the child's lower root (parent
+    # overlay) from under a live nested boot.
+    owner=$(basename "$d")
+    is_parent=
+    for cd in "$BASE"/*/; do
+      [ -f "$cd/config" ] || continue
+      [ "$(awk '/^parent /{print $2}' "$cd/config")" = "$owner" ] && is_parent=1
+    done
+    [ -z "$is_parent" ] || break
+    echo "subhurd-claim-slot: reclaiming stale slot $i from ${d%/} (owner dead)" >&2
+    rmdir "$BASE/.slots/$i" 2>/dev/null || true
+    if mkdir "$BASE/.slots/$i" 2>/dev/null; then
+      echo "$i"
+      exit 0
+    fi
+    break
+  done
+done
+
+echo "subhurd-claim-slot: no free slots (1..$MAXSLOTS exhausted); remove unused subhurds with subhurd-del or stale slot dirs under $BASE/.slots" >&2
+exit 1

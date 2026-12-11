@@ -24,10 +24,11 @@
 # kills the bootstrap ext2fs.static before anything is mounted.  The
 # $(task-create)/$(task-resume) tokens are consumed by the boot script
 # parser and pass no arguments, so they stay last.  ${subhurd.name} /
-# ${subhurd.ip} / ${subhurd.mask} are substituted by subhurd-boot
+# ${subhurd.ip} / ${subhurd.mask} / ${subhurd.gateway} are substituted
+# by subhurd-boot (gateway empty = subhurd-init's /24-derived default)
 # itself (sed on this template) before `boot` sees the script -- they
 # are NOT boot variables.  The kernel-command-line (-c) only feeds
 # /hurd/startup's own parsing; it does not reach pid 1.
 
-/hurd/ext2fs.static --readonly --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --kernel-task=${kernel-task} --exec-server-task=${exec-task} --subhurd-root-port=${subhurd-root} --subhurd-overlay-port=${subhurd-overlay} -T device ${root-device} --boot-command /hurd/subhurd-init ${subhurd.name} ${subhurd.ip} ${subhurd.mask} $(task-create) $(task-resume)
+/hurd/ext2fs.static --readonly --multiboot-command-line=${kernel-command-line} --host-priv-port=${host-port} --device-master-port=${device-port} --kernel-task=${kernel-task} --exec-server-task=${exec-task} --subhurd-root-port=${subhurd-root} --subhurd-overlay-port=${subhurd-overlay} -T device ${root-device} --boot-command /hurd/subhurd-init ${subhurd.name} ${subhurd.ip} ${subhurd.mask} ${subhurd.gateway} $(task-create) $(task-resume)
 /hurd/exec.static $(exec-task=task-create)

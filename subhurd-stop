@@ -34,6 +34,29 @@ DIR=$BASE/$NAME
 [ -d "$DIR" ] || { echo "subhurd-stop: no such subhurd $NAME" >&2; exit 1; }
 [ -f "$DIR/config" ] || { echo "subhurd-stop: $NAME has no config (incomplete create?); run subhurd-del $NAME to clean up" >&2; exit 1; }
 
+# Stopping a recorded parent strands running children (their
+# lower root and mux fabric go away with it).  Stop the children
+# first; a stopped child keeps its reservation and restarts fine.
+CHILDREN=
+for cd in "$BASE"/*/; do
+  [ -f "$cd/config" ] || continue
+  [ "$(awk '/^parent /{print $2}' "$cd/config" 2>/dev/null)" = "$NAME" ] && CHILDREN="$CHILDREN ${cd%/}"
+done
+CHILDREN=${CHILDREN# }
+# Only refuse when a child is actually live (boot pid); a child
+# that is already stopped/stale does not block the parent stop.
+LIVE_CHILDREN=
+for _cd in $CHILDREN; do
+  if [ -f "$_cd/pids/boot" ] && kill -0 "$(cat "$_cd/pids/boot" 2>/dev/null)" 2>/dev/null; then
+    LIVE_CHILDREN="$LIVE_CHILDREN ${_cd##*/}"
+  fi
+done
+unset _cd
+if [ -n "$LIVE_CHILDREN" ]; then
+  echo "subhurd-stop: $NAME is the parent of running:$LIVE_CHILDREN; stop those first" >&2
+  exit 1
+fi
+
 # Already stopped (no live boot or splice pid): idempotent success,
 # matching subhurd-add's already-running report.
 live=
