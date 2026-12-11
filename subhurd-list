@@ -1,7 +1,14 @@
 #!/bin/bash
 # subhurd-list: directory listing plus config cats.
 # There is no registry: the directories are the
-# record.  A row is stale when its pids/splice (or pids/boot) is dead.
+# record.  STATE is a pidfile guess (use subhurd-status for an
+# sshd health check):
+#   running   boot pid live (splice alone no longer counts: a dead
+#             child with a live splice read as running here before)
+#   stopped   $DIR/stopped marker (subhurd-stop) and boot dead
+#   stale     boot dead with no stopped marker (crashed)
+# Ephemeral (eph-*) rows are gate-owned sessions: shown with their
+# mode but never the persistent restart hint.
 # Stale slots are safe: the next subhurd-add reclaims them
 # automatically (restart the stale subhurd with `subhurd-add NAME`,
 # or remove it with `subhurd-del NAME`).
@@ -10,6 +17,13 @@
 # $SUBHURD_UPPER_STORE/upper/<NAME> (0 when the upper is absent).
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+
+case "${1:-}" in
+  -h|--help)
+    echo "usage: subhurd-list"
+    echo "List persistent and ephemeral subhurds (state is a pidfile guess; see subhurd-status)."
+    exit 0 ;;
+esac
 
 printf '%-16s %-12s %-4s %-8s %-40s %-6s %s\n' \
   NAME IP SLOT UPPER-KIB PORT MODE STATE
@@ -26,17 +40,25 @@ for d in $BASE/*/; do
     KIB=$(du -sk "$STORE/upper/$NAME" 2>/dev/null | cut -f1)
   fi
   STATE=
-  if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot")" 2>/dev/null; then
+  # Only the boot pid says the child is up: the splice is a
+  # host-side forwarder that happily outlives a dead child.
+  if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot" 2>/dev/null)" 2>/dev/null; then
     STATE=running
-  elif [ -f "$d/pids/splice" ] && kill -0 "$(cat "$d/pids/splice")" 2>/dev/null; then
-    STATE=running
+  elif [ -f "$d/stopped" ]; then
+    STATE=stopped
   else
     STATE=stale
   fi
   printf '%-16s %-12s %-4s %-8s %-40s %-6s %s\n' \
     "$NAME" "$IP" "$SLOT" "${KIB:-0}" "$PORT" "$MODE" "$STATE"
-  if [ "$STATE" = stale ]; then
-    echo "  hint: restart with 'subhurd-add $NAME' (slot reclaimed automatically) or remove with 'subhurd-del $NAME'"
-  fi
+  case "$NAME" in
+    eph-*) ;;
+    *)
+      if [ "$STATE" = stale ]; then
+        echo "  hint: restart with 'subhurd-add $NAME' (slot reclaimed automatically) or remove with 'subhurd-del $NAME'"
+      elif [ "$STATE" = stopped ]; then
+        echo "  hint: restart with 'subhurd-start $NAME' or remove with 'subhurd-del $NAME'"
+      fi ;;
+  esac
 done
 exit 0

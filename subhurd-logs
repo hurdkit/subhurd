@@ -1,0 +1,108 @@
+#!/bin/bash
+# subhurd-logs NAME [-f] [-n LINES] [--child-only|--top-only]:
+# one accessor for a subhurd's scattered logs.
+#
+# Sources, in order:
+#   console.log   $BASE/<NAME>/console.log: boot's stdout/stderr
+#                 (subhurd-init diagnostics + child console output;
+#                 appended across restarts by subhurd-boot)
+#   hook logs     var/log/nullhook.log + watchdog.log read through
+#                 the overlay merged view at $MNT/<NAME>/... (the
+#                 child's own /var/log; on the top level these paths
+#                 are the top level's logs, so they must be read
+#                 under the mount, not at /var/log)
+#   gate log      /var/log/subhurd-gate.log when present (top level)
+#
+# --child-only / --top-only restrict the set.  -f follows with
+# tail -F on the top-level files and polls the hook logs (they live
+# under the mount, which tail -F handles but a stopped subhurd's
+# unmounted path must not wedge on: missing files are reported and
+# skipped).  Ephemeral (eph-*) names are accepted (their dir is the
+# record until the gate tears it down).
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-logs NAME [-f] [-n LINES] [--child-only|--top-only]
+Print NAME's console.log, child hook logs (nullhook/watchdog) and
+the top-level gate log.  -f follows; -n limits lines per file.
+EOF
+}
+
+NAME=
+FOLLOW=
+LINES=
+ONLY=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -f|--follow) FOLLOW=1; shift ;;
+    -n) LINES=$2; shift 2 ;;
+    -n*) LINES=${1#-n}; shift ;;
+    --lines) LINES=$2; shift 2 ;;
+    --lines=*) LINES=${1#--lines=}; shift ;;
+    --child-only) ONLY=child; shift ;;
+    --top-only) ONLY=top; shift ;;
+    --) shift; [ $# -gt 0 ] && NAME=$1 && shift ;;
+    -*) usage >&2; exit 2 ;;
+    *) [ -z "$NAME" ] || { usage >&2; exit 2; }; NAME=$1; shift ;;
+  esac
+done
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+case "$LINES" in
+  ''|*[!0-9]*) [ -n "$LINES" ] && { echo "subhurd-logs: bad -n value: $LINES" >&2; exit 2; } ;;
+esac
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-logs: bad NAME: $NAME" >&2; exit 2 ;;
+esac
+DIR=$BASE/$NAME
+MOUNT=$MNT_ROOT/$NAME
+
+[ -d "$DIR" ] || { echo "subhurd-logs: no such subhurd $NAME" >&2; exit 1; }
+
+# Collect the files that exist, top-level (operator-side) first.
+FILES=
+add_file () { # path label: append if a regular file
+  if [ -f "$1" ]; then
+    FILES="$FILES
+$1"
+  fi
+}
+if [ "$ONLY" != child ]; then
+  add_file "$DIR/console.log" console
+  add_file "/var/log/subhurd-gate.log" gate
+fi
+if [ "$ONLY" != top ]; then
+  add_file "$MOUNT/var/log/nullhook.log" nullhook
+  add_file "$MOUNT/var/log/watchdog.log" watchdog
+fi
+
+if [ -z "$FILES" ]; then
+  echo "subhurd-logs: no logs found for $NAME (console.log, hook logs under $MOUNT/var/log)" >&2
+  exit 1
+fi
+
+# trim leading newline from collection
+FILES=${FILES#"
+"}
+
+if [ -n "$FOLLOW" ]; then
+  # tail -F copes with rotation/unmount gaps; missing files were
+  # already filtered above.
+  if [ -n "$LINES" ]; then
+    exec tail -F -n "$LINES" $FILES
+  else
+    exec tail -F -n 20 $FILES
+  fi
+fi
+
+for f in $FILES; do
+  echo "=== $f ==="
+  if [ -n "$LINES" ]; then
+    tail -n "$LINES" "$f"
+  else
+    cat "$f"
+  fi
+done

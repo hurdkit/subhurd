@@ -1,0 +1,104 @@
+#!/bin/bash
+# subhurd-config NAME [KEY=VALUE ...]: show or edit a persistent
+# subhurd's recorded configuration ($BASE/<NAME>/config).
+#
+# Without KEY=VALUE pairs, prints the config.  With pairs, rewrites
+# ONLY the listed keys (slot, ip, port) on a stopped subhurd: a
+# running subhurd's splice/boot were started with the old values,
+# so editing live would desync config from reality.  Slot moves
+# claim the new slot dir atomically (a taken slot is refused, never
+# stolen) and release the old one; ip must match slot+10's
+# allocation rule only when slot is also being set (custom --ip at
+# add time is preserved otherwise: only the named keys change).
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-config NAME [KEY=VALUE ...]
+Show NAME's config, or set KEY=VALUE pairs (slot, ip, port) on a
+stopped subhurd.  Example: subhurd-config demo port=2210
+EOF
+}
+
+valid_name () {
+  case "$1" in
+    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+NAME=${1:-}
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+valid_name "$NAME" || { echo "subhurd-config: bad NAME: $NAME" >&2; exit 2; }
+case "$NAME" in
+  eph-*) echo "subhurd-config: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
+esac
+DIR=$BASE/$NAME
+[ -d "$DIR" ] || { echo "subhurd-config: no such subhurd $NAME" >&2; exit 1; }
+[ -f "$DIR/config" ] || { echo "subhurd-config: $NAME has no config" >&2; exit 1; }
+
+if [ $# -eq 1 ]; then
+  cat "$DIR/config"
+  exit 0
+fi
+
+if [ -f "$DIR/pids/boot" ] && kill -0 "$(cat "$DIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
+  echo "subhurd-config: $NAME is running; stop it first (subhurd-stop $NAME)" >&2
+  exit 1
+fi
+
+# Parse and validate all pairs before touching anything.
+NEWSLOT=
+NEWIP=
+NEWPORT=
+shift
+for kv in "$@"; do
+  case "$kv" in
+    slot=*) val=${kv#slot=}
+      case "$val" in ''|*[!0-9]*|5) echo "subhurd-config: bad slot (1..63, never 5): $val" >&2; exit 2 ;; esac
+      [ "$val" -ge 1 ] && [ "$val" -le 63 ] || { echo "subhurd-config: slot out of range: $val" >&2; exit 2; }
+      NEWSLOT=$val ;;
+    ip=*) val=${kv#ip=}
+      case "$val" in ''|*[!0-9.]*) echo "subhurd-config: bad ip: $val" >&2; exit 2 ;; esac
+      NEWIP=$val ;;
+    port=*) val=${kv#port=}
+      case "$val" in ''|*[!0-9]*) echo "subhurd-config: bad port: $val" >&2; exit 2 ;; esac
+      NEWPORT=$val ;;
+    *) echo "subhurd-config: unknown key (slot, ip, port): $kv" >&2; exit 2 ;;
+  esac
+done
+
+OLDSLOT=$(awk '/^slot /{print $2}' "$DIR/config")
+
+# Claim a new slot before releasing the old (atomic mkdir; a taken
+# slot refuses the whole edit so config never half-applies).
+NEEDCLAIM=
+if [ -n "$NEWSLOT" ] && [ "$NEWSLOT" != "$OLDSLOT" ]; then
+  NEEDCLAIM=$NEWSLOT
+  if ! mkdir "$BASE/.slots/$NEWSLOT" 2>/dev/null; then
+    echo "subhurd-config: slot $NEWSLOT is taken; refusing (free it with subhurd-del on its owner first)" >&2
+    exit 1
+  fi
+fi
+
+# Rewrite only the named keys; every other line is verbatim.
+awk -v slot="$NEWSLOT" -v ip="$NEWIP" -v port="$NEWPORT" '
+  slot != "" && $1 == "slot" { $2 = slot }
+  slot != "" && $1 == "mux"  { $2 = "eth0m/" slot }
+  ip   != "" && $1 == "ip"   { $2 = ip }
+  port != "" && $1 == "port" { $2 = port }
+  { print }
+' "$DIR/config" > "$DIR/config.tmp" || {
+  [ -n "$NEEDCLAIM" ] && rmdir "$BASE/.slots/$NEEDCLAIM" 2>/dev/null || true
+  exit 1
+}
+mv "$DIR/config.tmp" "$DIR/config"
+
+if [ -n "$NEEDCLAIM" ] && [ -n "${OLDSLOT:-}" ]; then
+  rmdir "$BASE/.slots/$OLDSLOT" 2>/dev/null || true
+fi
+cat "$DIR/config"

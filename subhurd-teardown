@@ -30,14 +30,27 @@ set -u
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
 
+usage () {
+  cat <<'EOF'
+usage: subhurd-teardown NAME [--keep-upper]
+Stop NAME's splice/boot processes and overlay mount in the shared
+order.  Default is delete semantics for the caller (del/gate rm
+the dir/upper themselves); --keep-upper means restart semantics:
+dir, config and upper are preserved, only procs/mount go away.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
 NAME=${1:-}
 KEEP_UPPER=
 case "${2:-}" in
   --keep-upper) KEEP_UPPER=1 ;;
   '') ;;
-  *) echo "usage: subhurd-teardown NAME [--keep-upper]" >&2; exit 2 ;;
+  *) usage >&2; exit 2 ;;
 esac
-[ -n "$NAME" ] || { echo "usage: subhurd-teardown NAME [--keep-upper]" >&2; exit 2; }
+[ -n "$NAME" ] || { usage >&2; exit 2; }
 case "$NAME" in
   ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-teardown: bad NAME: $NAME" >&2; exit 2 ;;
 esac

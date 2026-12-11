@@ -16,8 +16,22 @@
 set -e
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-diff NAME [DIR]
+Copy NAME's modified-files tree (its overlay upper) to DIR
+(default $BASE/<NAME>/modified); deletions are listed in
+DIR/.deleted.  Snapshot only: nothing applies it back (see
+subhurd-snapshot / subhurd-clone for upper-level snapshots).
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
 NAME=${1:-}
-[ -n "$NAME" ] || { echo "usage: subhurd-diff NAME [DIR]" >&2; exit 2; }
+[ -n "$NAME" ] || { usage >&2; exit 2; }
 case "$NAME" in
   ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-diff: bad NAME: $NAME" >&2; exit 2 ;;
 esac

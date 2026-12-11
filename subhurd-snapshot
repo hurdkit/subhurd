@@ -1,0 +1,117 @@
+#!/bin/bash
+# subhurd-snapshot NAME [LABEL]: copy NAME's overlay upper to a
+# timestamped snapshot under $BASE/.snapshots/<NAME>/<stamp>/
+# (for a NEWNAME, subhurd-clone forks from it; to restore, stop
+# NAME, replace its upper with a snapshot's upper/ copy, start it).
+#
+# A snapshot is a plain recursive copy of the upper (cp -a preserves
+# symlinks/fifos/devices/modes without root-level tricks), taken
+# with the overlay quiesced: snapshots of a running subhurd are
+# refused, because a live overlay's upper can change mid-copy and
+# the pager cache may not have flushed.  Stop first (subhurd-stop)
+# or snapshot a stopped subhurd.  With LABEL, the stamp is
+# <epoch>-<LABEL>; without, just <epoch>.  The snapshot records
+# SOURCE and CREATED in a meta file; --list shows NAME's snapshots.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+SNAPROOT=${SUBHURD_SNAPSHOT_DIR:-$BASE/.snapshots}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-snapshot NAME [LABEL]
+       subhurd-snapshot --list NAME
+Copy NAME's stopped upper to $BASE/.snapshots/<NAME>/<stamp>/.
+LABEL (optional) makes the stamp <epoch>-<LABEL>.
+EOF
+}
+
+valid_name () {
+  case "$1" in
+    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+if [ "${1:-}" = --list ]; then
+  NAME=${2:-}
+  [ -n "$NAME" ] || { usage >&2; exit 2; }
+  valid_name "$NAME" || { echo "subhurd-snapshot: bad NAME: $NAME" >&2; exit 2; }
+  if [ ! -d "$SNAPROOT/$NAME" ]; then
+    echo "subhurd-snapshot: no snapshots for $NAME"
+    exit 0
+  fi
+  for d in "$SNAPROOT/$NAME"/*/; do
+    [ -d "$d" ] || continue
+    stamp=$(basename "$d")
+    kib=$(du -sk "$d/upper" 2>/dev/null | cut -f1)
+    printf '%s upper-kib %s\n' "$stamp" "${kib:-0}"
+  done
+  exit 0
+fi
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --list) usage >&2; exit 2 ;;
+esac
+NAME=${1:-}
+LABEL=${2:-}
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+[ $# -le 2 ] || { usage >&2; exit 2; }
+valid_name "$NAME" || { echo "subhurd-snapshot: bad NAME: $NAME" >&2; exit 2; }
+case "$LABEL" in
+  ''|*[!a-zA-Z0-9_-]*) [ -n "$LABEL" ] && { echo "subhurd-snapshot: bad LABEL: $LABEL" >&2; exit 2; } ;;
+esac
+case "$NAME" in
+  eph-*) echo "subhurd-snapshot: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
+esac
+DIR=$BASE/$NAME
+UPPER=$STORE/upper/$NAME
+
+[ -d "$DIR" ] || { echo "subhurd-snapshot: no such subhurd $NAME" >&2; exit 1; }
+[ -d "$UPPER" ] || { echo "subhurd-snapshot: $NAME has no upper yet (never booted)" >&2; exit 1; }
+
+# Refuse a live boot: cp -a of a mutating upper is torn (pager
+# cache flushes and child writes race the copy).
+if [ -f "$DIR/pids/boot" ] && kill -0 "$(cat "$DIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
+  echo "subhurd-snapshot: $NAME is running; stop it first (subhurd-stop $NAME)" >&2
+  exit 1
+fi
+
+STAMP=$(date +%s)
+[ -n "$LABEL" ] && STAMP="$STAMP-$LABEL"
+DEST=$SNAPROOT/$NAME/$STAMP
+mkdir -p "$DEST" || exit 1
+# Copy regular/dirs/symlinks only (newline loop, NOT read -d:
+# the guest bash's read lacks -d and shreds NUL-delimited paths
+# into etc/etc duplications observed live).  proc/ and servers/
+# are also excluded: they hold the source boot's live
+# translator state; copying them wedges a fork's first-boot
+# sshd sessions (auth ok, channel dies; second boot works).
+# A fresh upper recreates both at boot, so nothing persistent
+# is lost: the upper also holds live
+# translator nodes (servers/, proc/) whose backing translators
+# died with the subhurd; cp -a stat/read on them hangs (EIO /
+# translator-died observed live).  find follows neither symlinks
+# nor procfs magic links beyond the nodes themselves.
+mkdir -p "$DEST/upper" || exit 1
+( cd "$UPPER" && perl -e 'alarm(60); exec @ARGV' timeout 0 find . -xdev \( -type f -o -type l -o -type d \) -print 2>/dev/null \
+    | while IFS= read -r rel; do
+        # find emits ./etc/... or etc/... and '.' for the root:
+        # strip either prefix, skip the root dir itself, and skip
+        # any nested repeat (etc/etc) a prior bad copy may hold.
+        rel=${rel#./}
+        case "$rel" in ''|.|./*) continue ;; proc|proc/*|servers|servers/*|run|run/*) continue ;; esac
+        # skip a path whose first component repeats (etc/etc/...)
+        case "$rel" in
+          */*) first=${rel%%/*}; rest=${rel#*/}; case "$rest" in "$first"|"$first"/*) continue ;; esac ;;
+        esac
+        if [ -d "$UPPER/$rel" ] && [ ! -L "$UPPER/$rel" ]; then
+          mkdir -p "$DEST/upper/$rel"
+        else
+          mkdir -p "$DEST/upper/$(dirname "$rel")"
+          cp -a "$UPPER/$rel" "$DEST/upper/$rel" 2>/dev/null || true
+        fi
+      done ) || { echo "subhurd-snapshot: copy failed" >&2; exit 1; }
+printf 'source %s\ncreated %s\nlabel %s\n' "$NAME" "$(date +%s)" "$LABEL" > "$DEST/meta"
+echo "snapshot $NAME at $DEST"

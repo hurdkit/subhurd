@@ -17,11 +17,23 @@
 set -e
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 
+usage () {
+    cat <<'EOF'
+usage: subhurd-net-setup [--apply]
+Install the eth0m multiplexer (bridged to /dev/vnet0) and write the
+net fallback script.  Without --apply, only prints the candidate
+pfinet re-point command; with --apply, re-points the live pfinet
+(drops SSH; run detached in a maintenance window).
+EOF
+}
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+esac
 APPLY=
 if [ "${1:-}" = "--apply" ]; then
     APPLY=1
 elif [ $# -gt 0 ]; then
-    echo "usage: subhurd-net-setup [--apply]" >&2
+    usage >&2
     exit 2
 fi
 

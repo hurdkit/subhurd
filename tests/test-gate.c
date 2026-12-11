@@ -141,6 +141,35 @@ main (void)
   check (count_running () == 1, "count_running counts only live boot pids");
   check (count_parked () == 1, "count_parked counts parked markers");
 
+  /* ip_allowed: NULL/empty allow-all, exact, prefix, fail-closed. */
+  check (ip_allowed ("10.0.2.11", NULL) == 1, "ip_allowed NULL allows all");
+  check (ip_allowed ("10.0.2.11", "") == 1, "ip_allowed empty allows all");
+  check (ip_allowed ("10.0.2.11", "10.0.2.11") == 1, "ip_allowed exact hit");
+  check (ip_allowed ("10.0.2.12", "10.0.2.11") == 0, "ip_allowed exact miss");
+  check (ip_allowed ("10.0.2.99", "10.0.2.0/24") == 1, "ip_allowed /24 hit");
+  check (ip_allowed ("10.0.3.99", "10.0.2.0/24") == 0, "ip_allowed /24 miss");
+  check (ip_allowed ("192.168.1.5", "10.0.0.0/8,192.168.1.0/24") == 1,
+	 "ip_allowed second entry hit");
+  check (ip_allowed ("1.2.3.4", "not-an-ip") == 0, "ip_allowed malformed fails closed");
+  check (ip_allowed ("1.2.3.4", "0.0.0.0/0") == 1, "ip_allowed /0 matches all");
+
+  /* rate_check: 0 disables; budget enforced per source/minute. */
+  check (rate_check ("10.9.9.9", 0) == 1, "rate_check 0 disables");
+  rate_nbuckets = 0;
+  check (rate_check ("10.9.9.1", 2) == 1, "rate_check first allowed");
+  check (rate_check ("10.9.9.1", 2) == 1, "rate_check second allowed");
+  check (rate_check ("10.9.9.1", 2) == 0, "rate_check third refused");
+  check (rate_check ("10.9.9.2", 2) == 1, "rate_check other source allowed");
+
+  /* eph_name: unique across calls (counter), eph- prefix. */
+  {
+    char n1[64], n2[64];
+    eph_name (n1, sizeof n1);
+    eph_name (n2, sizeof n2);
+    check (! strncmp (n1, "eph-", 4), "eph_name prefix");
+    check (strcmp (n1, n2) != 0, "eph_name unique per call");
+  }
+
   if (failures)
     {
       printf ("FAIL (%d checks)\n", failures);

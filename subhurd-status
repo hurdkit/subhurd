@@ -1,0 +1,108 @@
+#!/bin/bash
+# subhurd-status NAME: health of one subhurd, distinct from
+# subhurd-list's pidfile guess.
+#
+# STATE is derived, in order:
+#   stopped   a $DIR/stopped marker exists (written by subhurd-stop;
+#             subhurd-start/add clear it) and no boot pid is live
+#   running   boot pid live AND sshd answers (banner probe below)
+#   degraded  boot pid live but sshd does not answer
+#   stale     no live boot pid (previous boot/splice died)
+#
+# The sshd probe is the point list cannot make: kill -0 on the
+# splice/boot pidfiles says a process exists, not that the child's
+# sshd answers.  The probe reads the SSH banner (like
+# subhurd-gate's tcp_probe) rather than a bare connect, so a
+# half-started sshd whose listener is bound but whose session
+# children die still reads as degraded.  Exit status is 0 only
+# when running; operators and scripts can gate on it.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-status NAME
+Report NAME's slot/IP/port, pid liveness and sshd health.
+Exits 0 only when the subhurd is running with sshd answering.
+EOF
+}
+
+NAME=${1:-}
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-status: bad NAME: $NAME" >&2; exit 2 ;;
+esac
+DIR=$BASE/$NAME
+
+[ -d "$DIR" ] || { echo "subhurd-status: no such subhurd $NAME" >&2; exit 1; }
+[ -f "$DIR/config" ] || { echo "subhurd-status: $NAME has no config (incomplete create?)" >&2; exit 1; }
+
+SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
+IP=$(awk '/^ip /{print $2}' "$DIR/config")
+PORT=$(awk '/^port /{print $2}' "$DIR/config")
+MODE=$(awk '/^mode /{print $2}' "$DIR/config")
+
+pid_live () { # pidfile: echo live/dead/none
+  if [ -f "$1" ]; then
+    p=$(cat "$1" 2>/dev/null)
+    case "$p" in
+      ''|*[!0-9]*) echo dead ;;
+      *) if [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null; then echo live; else echo dead; fi ;;
+    esac
+  else
+    echo none
+  fi
+}
+BOOT_STATE=$(pid_live "$DIR/pids/boot")
+SPLICE_STATE=$(pid_live "$DIR/pids/splice")
+OVERLAY_STATE=$(pid_live "$DIR/pids/overlay")
+
+# sshd banner probe (bounded): only meaningful when boot is live.
+SSHD=down
+if [ "$BOOT_STATE" = live ] && [ -n "${IP:-}" ]; then
+  if timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+    SSHD=up
+  fi
+fi
+
+if [ "$BOOT_STATE" != live ]; then
+  if [ -f "$DIR/stopped" ]; then
+    STATE=stopped
+  else
+    STATE=stale
+  fi
+elif [ "$SSHD" = up ]; then
+  STATE=running
+else
+  STATE=degraded
+fi
+
+KIB=0
+if [ -d "$STORE/upper/$NAME" ]; then
+  KIB=$(du -sk "$STORE/upper/$NAME" 2>/dev/null | cut -f1)
+  [ -n "$KIB" ] || KIB=0
+fi
+
+printf 'name %s\n' "$NAME"
+printf 'state %s\n' "$STATE"
+printf 'mode %s\n' "${MODE:-unknown}"
+printf 'slot %s ip %s port %s\n' "${SLOT:-?}" "${IP:-?}" "${PORT:-?}"
+printf 'boot %s splice %s overlay %s sshd %s\n' "$BOOT_STATE" "$SPLICE_STATE" "$OVERLAY_STATE" "$SSHD"
+printf 'upper-kib %s\n' "$KIB"
+if [ -f "$DIR/stopped" ]; then
+  printf 'stopped-at %s\n' "$(awk '/^stopped /{print $2}' "$DIR/stopped")"
+fi
+if [ "$STATE" = stale ]; then
+  echo "hint: restart with 'subhurd-add $NAME' (slot reclaimed automatically) or remove with 'subhurd-del $NAME'" >&2
+elif [ "$STATE" = stopped ]; then
+  echo "hint: restart with 'subhurd-start $NAME'" >&2
+elif [ "$STATE" = degraded ]; then
+  echo "hint: boot is live but sshd is not answering; see 'subhurd-logs $NAME'" >&2
+fi
+
+[ "$STATE" = running ]

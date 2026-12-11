@@ -42,6 +42,18 @@
 #define DEF_ADDR	"127.0.0.1"
 #define DEF_CAP		8
 #define DEF_IDLE	(2 * 3600)
+/* Connect-and-hold bound: a client that connects and sends nothing
+   must not burn a cold boot/slot until the session idle timeout.
+   The handler waits this long for the client's first bytes before
+   claiming/booting anything; past it the connection is dropped.
+   30s matches sshd's own LoginGraceTime default order of magnitude
+   and leaves a real ssh client (which speaks immediately) ample
+   room, including over a slow link. */
+#define DEF_HELLO	30
+/* Per-source rate limit (env SUBHURD_GATE_RATELIMIT, connections
+   per minute; -r PERMIN): bounds connect-and-hold churn from one
+   source beyond the global cap.  0 disables (default). */
+#define DEF_RATELIMIT	0
 /* Slot N addresses as 10.0.2.(N+10) (slot_ip(), subhurd-add), so
    N+10 must stay <= 255: the compile-time ceiling is 245, not 255
    (256+ would format an invalid "10.0.2.256").  Runtime limit via
@@ -62,6 +74,25 @@ static char *tcpsplice;
 static int max_slots = DEF_MAXSLOTS;
 static int boot_timeout = 60;
 static long parked_mem_kb = 256 * 1024;
+static int hello_timeout = DEF_HELLO;
+static int ratelimit_permin = DEF_RATELIMIT;
+/* Drain state: SIGTERM/SIGINT set draining; the accept loop stops
+   accepting (closes the listen socket) and exits once no handler
+   children remain.  Refill is killed first (it would keep parking
+   fresh ephemerals nobody claims).  Without this, SIGTERM orphaned
+   handlers + refill, each holding ephemerals until idle timeout. */
+static volatile sig_atomic_t draining;
+/* Allowlist: comma-separated IPv4/prefixes (env
+   SUBHURD_GATE_ALLOWLIST, -A LIST).  NULL/empty allows all. */
+static char *allowlist;
+/* Per-source rate buckets: small fixed table keyed by IPv4 (the
+   gate serves few sources; a linear scan is fine and avoids a
+   hash).  Each entry counts connects in the current minute
+   window; the window rolls on wall-clock minute. */
+#define MAX_RATE_SOURCES 128
+struct rate_bucket { unsigned int addr; long window; int count; };
+static struct rate_bucket rate_buckets[MAX_RATE_SOURCES];
+static int rate_nbuckets;
 
 static int
 mkdir_p (const char *path)
@@ -246,6 +277,110 @@ static void
 slot_ip (int slot, char *buf, size_t len)
 {
   snprintf (buf, len, "10.0.2.%d", slot + 10);
+}
+
+/* Is ADDR allowed by the -A allowlist?  LIST is comma-separated
+   IPv4 addresses or IPv4/prefixlen (0..32).  Empty/NULL list
+   allows everything (the historical default).  A malformed entry
+   never matches, so a typo fails closed for that entry rather
+   than opening the gate. */
+static int
+ip_allowed (const char *addr, const char *list)
+{
+  unsigned int want_host;
+  struct in_addr ia;
+  const char *p;
+  if (! list || ! *list)
+    return 1;
+  if (inet_pton (AF_INET, addr, &ia) != 1)
+    return 0;
+  want_host = ntohl (ia.s_addr);
+  p = list;
+  while (*p)
+    {
+      char entry[64];
+      const char *comma = strchr (p, ',');
+      size_t n = comma ? (size_t) (comma - p) : strlen (p);
+      char *slash;
+      unsigned int net_host;
+      int prefix = 32;
+      if (n == 0 || n >= sizeof entry)
+	{
+	  p = comma ? comma + 1 : p + n;
+	  continue;
+	}
+      memcpy (entry, p, n);
+      entry[n] = '\0';
+      /* trim surrounding spaces (comma lists are hand-written) */
+      {
+	char *s = entry, *e;
+	while (*s == ' ' || *s == '\t') s++;
+	e = s + strlen (s);
+	while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
+	if (s != entry) memmove (entry, s, strlen (s) + 1);
+      }
+      slash = strchr (entry, '/');
+      if (slash)
+	{
+	  prefix = atoi (slash + 1);
+	  *slash = '\0';
+	  if (prefix < 0 || prefix > 32)
+	    prefix = 32;
+	}
+      if (inet_pton (AF_INET, entry, &ia) == 1)
+	{
+	  unsigned int mask = prefix == 0 ? 0u : (0xffffffffu << (32 - prefix));
+	  net_host = ntohl (ia.s_addr);
+	  if ((want_host & mask) == (net_host & mask))
+	    return 1;
+	}
+      p = comma ? comma + 1 : p + n;
+    }
+  return 0;
+}
+
+/* Per-source per-minute connect budget.  Returns 1 when ADDR may
+   proceed (and records the connect), 0 when over budget.  The
+   limit 0 disables.  Buckets roll every wall-clock minute; the
+   table is capped (oldest window evicted when full). */
+static int
+rate_check (const char *addr, int permin)
+{
+  unsigned int key;
+  struct in_addr ia;
+  long window;
+  int i, slot_free = -1;
+  if (permin <= 0)
+    return 1;
+  if (inet_pton (AF_INET, addr, &ia) != 1)
+    return 1;
+  key = ia.s_addr;
+  window = (long) (time (0) / 60);
+  for (i = 0; i < rate_nbuckets; i++)
+    {
+      if (rate_buckets[i].addr == key)
+	{
+	  if (rate_buckets[i].window != window)
+	    {
+	      rate_buckets[i].window = window;
+	      rate_buckets[i].count = 0;
+	    }
+	  if (rate_buckets[i].count >= permin)
+	    return 0;
+	  rate_buckets[i].count++;
+	  return 1;
+	}
+      if (rate_buckets[i].window != window && slot_free < 0)
+	slot_free = i;
+    }
+  if (rate_nbuckets < MAX_RATE_SOURCES)
+    slot_free = rate_nbuckets++;
+  if (slot_free < 0)
+    return 1;		/* table full of current-minute sources: allow */
+  rate_buckets[slot_free].addr = key;
+  rate_buckets[slot_free].window = window;
+  rate_buckets[slot_free].count = 1;
+  return 1;
 }
 
 static int
@@ -802,29 +937,76 @@ handle_client (int clientfd, int idle_timeout, int cap)
 
   syslog (LOG_INFO, "subhurd %s up for client", name);
 
-  splice_pid = fork ();
+  /* Splice fork with one retry: a parked claim proved sshd answers
+     (claim_parked tcp_probe) but the splice connect can still lose
+     the race against a child that answered the probe and died
+     right after (the cold-boot retry in handle_client covers the
+     boot side; this covers the warm side).  Retry means
+     re-probing and, if sshd is gone, tearing down so the client
+     does not get a spliced-to-nothing session. */
+  splice_pid = -1;
+  {
+    int attempt;
+    for (attempt = 0; attempt < 2; attempt++)
+      {
+	if (attempt > 0 && tcp_probe (ip, 22, 2000) != 0)
+	  break;
+	splice_pid = fork ();
+	if (splice_pid < 0)
+	  continue;
+	if (splice_pid == 0)
+	  {
+	    dup2 (clientfd, 0);
+	    dup2 (clientfd, 1);
+	    close (clientfd);
+	    snprintf (ip_port, sizeof ip_port, "%s:22", ip);
+	    execl (tcpsplice, "tcpsplice", ip_port, (char *) 0);
+	    _exit (127);
+	  }
+	break;
+      }
+  }
   if (splice_pid < 0)
     {
       teardown (name, slot, boot_pid, 0);
       return;
     }
-  if (splice_pid == 0)
-    {
-      dup2 (clientfd, 0);
-      dup2 (clientfd, 1);
-      close (clientfd);
-      snprintf (ip_port, sizeof ip_port, "%s:22", ip);
-      execl (tcpsplice, "tcpsplice", ip_port, (char *) 0);
-      _exit (127);
-    }
 
   /* One owner per connection: teardown on splice exit, client hangup,
-     idle timeout, or boot death.  */
+     idle timeout, or boot death.  The splice-child instant-death fix:
+     a splice that exits within the first second while boot/sshd is
+     still live almost always means the spliced connect lost the
+     race (child answered probe, then died, or splice raced the
+     banner).  Re-probe once and re-splice a fresh child; the client
+     socket is still ours (the dead splice only dup'd it), so the
+     handshake the client is waiting on is unaffected. */
   for (;;)
     {
       struct pollfd p = { clientfd, POLLIN, 0 };
-      if (waitpid (splice_pid, 0, WNOHANG) > 0)
-	break;
+      int splice_dead = waitpid (splice_pid, 0, WNOHANG) > 0;
+      if (splice_dead)
+	{
+	  if (time (0) - started < 2 && kill (boot_pid, 0) == 0
+	      && tcp_probe (ip, 22, 2000) == 0)
+	    {
+	      pid_t np = fork ();
+	      if (np == 0)
+		{
+		  dup2 (clientfd, 0);
+		  dup2 (clientfd, 1);
+		  close (clientfd);
+		  snprintf (ip_port, sizeof ip_port, "%s:22", ip);
+		  execl (tcpsplice, "tcpsplice", ip_port, (char *) 0);
+		  _exit (127);
+		}
+	      if (np > 0)
+		{
+		  splice_pid = np;
+		  continue;
+		}
+	    }
+	  break;
+	}
       if (waitpid (boot_pid, 0, WNOHANG) > 0)
 	break;
       if (poll (&p, 1, 1000) > 0
@@ -837,6 +1019,74 @@ handle_client (int clientfd, int idle_timeout, int cap)
 
   teardown (name, slot, boot_pid, splice_pid);
   syslog (LOG_INFO, "subhurd %s torn down", name);
+}
+
+/* Status dump (admin surface): one line per ephemeral subhurd
+   plus gate totals, written to $BASE/.gate-status (mode 0644) and
+   mirrored to syslog.  Operators read the file instead of guessing
+   from pidfiles; handlers refresh it on claim/teardown, refill on
+   park.  Best-effort: a failed write never fails a session. */
+static void
+dump_status (int cap, int pool)
+{
+  char path[600], line[512];
+  FILE *f;
+  DIR *d;
+  struct dirent *e;
+  int nrunning = 0, nparked = 0;
+
+  snprintf (path, sizeof path, "%s/.gate-status", base_dir);
+  f = fopen (path, "w");
+  if (! f)
+    return;
+  fprintf (f, "gate %d cap %d pool %d draining %d\n",
+	   (int) getpid (), cap, pool, draining ? 1 : 0);
+  fprintf (f, "running %d parked %d\n", count_running (), count_parked ());
+  d = opendir (base_dir);
+  if (d)
+    {
+      while ((e = readdir (d)) != 0)
+	{
+	  char val[256], ipbuf[64], slotbuf[32];
+	  if (strncmp (e->d_name, "eph-", 4) != 0)
+	    continue;
+	  nrunning++;	/* per-eph lines below; totals from counters */
+	  (void) nrunning;
+	  if (config_get (e->d_name, "slot", slotbuf, sizeof slotbuf) != 0)
+	    snprintf (slotbuf, sizeof slotbuf, "?");
+	  if (config_get (e->d_name, "ip", ipbuf, sizeof ipbuf) != 0)
+	    snprintf (ipbuf, sizeof ipbuf, "?");
+	  {
+	    char bp[600];
+	    const char *st = "stale";
+	    snprintf (bp, sizeof bp, "%s/%s/pids/boot", base_dir, e->d_name);
+	    if (read_line (bp, val, sizeof val) == 0)
+	      {
+		int pid = atoi (val);
+		char pp[600];
+		snprintf (pp, sizeof pp, "%s/%s/pids/parked", base_dir, e->d_name);
+		if (pid > 1 && kill (pid, 0) == 0)
+		  st = access (pp, F_OK) == 0 ? "parked" : "running";
+	      }
+	    snprintf (line, sizeof line, "eph %s slot %s ip %s state %s\n",
+		      e->d_name, slotbuf, ipbuf, st);
+	    fputs (line, f);
+	    syslog (LOG_INFO, "%s", line);
+	  }
+	}
+      closedir (d);
+    }
+  fclose (f);
+  (void) nparked;
+}
+
+/* SIGTERM/SIGINT: start draining.  Only flag state here (signal
+   safety); the accept loop acts on it. */
+static void
+on_term (int sig)
+{
+  (void) sig;
+  draining = 1;
 }
 
 static int
@@ -862,16 +1112,43 @@ listen_on (const char *addr, int port)
   return fd;
 }
 
+static void
+gate_usage (FILE *out)
+{
+  fprintf (out,
+	   "usage: subhurd-gate [-p PORT] [-a ADDR] [-c CAP] [-k POOL]\n"
+	   "                    [-t IDLE] [-d BASEDIR] [-b BOOT] [-S TCPSPLICE]\n"
+	   "                    [-m MASKS] [-A ALLOWLIST] [-r PERMIN] [-e HELLO]\n"
+	   "Ephemeral subhurd SSH gatekeeper: each connection gets a fresh\n"
+	   "subhurd (parked pool of -k, cap -c), torn down on disconnect.\n"
+	   "  -p PORT        listen port (default 2222)\n"
+	   "  -a ADDR        listen address (default 127.0.0.1)\n"
+	   "  -c CAP         max concurrent subhurds (default 8)\n"
+	   "  -k POOL        parked warm pool size (default: memory budget)\n"
+	   "  -t IDLE        session idle timeout seconds (default 7200)\n"
+	   "  -d BASEDIR     state dir (SUBHURD_BASE, default /var/lib/subhurds)\n"
+	   "  -b BOOT        subhurd-boot path (SUBHURD_BOOT)\n"
+	   "  -S TCPSPLICE   tcpsplice path (SUBHURD_TCPSPLICE)\n"
+	   "  -m MASKS       extra first-boot mask list (SUBHURD_MASK_FILE)\n"
+	   "  -A ALLOWLIST   comma IPv4[/prefix] allowlist (SUBHURD_GATE_ALLOWLIST)\n"
+	   "  -r PERMIN      per-source connects/minute, 0=off (default 0)\n"
+	   "  -e HELLO       seconds to wait for client first bytes (default 30)\n"
+	   "SIGTERM/SIGINT drains: stops accepting, waits for handlers,\n"
+	   "then exits (parked ephemerals are swept by the next gate).\n"
+	   "Status dump: $BASE/.gate-status refreshed on claim/teardown.\n");
+}
+
 int
 main (int argc, char **argv)
 {
   int port = DEF_PORT, cap = DEF_CAP, pool = -1, idle = DEF_IDLE;
   char *addr = DEF_ADDR;
   int lfd, c, clientfd;
+  pid_t refill_pid = 0;
   struct sockaddr_in peer;
   socklen_t plen = sizeof peer;
 
-  while ((c = getopt (argc, argv, "p:a:c:k:t:d:b:S:m:")) != -1)
+  while ((c = getopt (argc, argv, "p:a:c:k:t:d:b:S:m:A:r:e:h")) != -1)
     switch (c)
       {
       case 'p':
@@ -901,10 +1178,20 @@ main (int argc, char **argv)
       case 'm':
 	mask_file = optarg;
 	break;
+      case 'A':
+	allowlist = optarg;
+	break;
+      case 'r':
+	ratelimit_permin = atoi (optarg);
+	break;
+      case 'e':
+	hello_timeout = atoi (optarg);
+	break;
+      case 'h':
+	gate_usage (stdout);
+	return 0;
       default:
-	fprintf (stderr,
-		 "usage: subhurd-gate [-p PORT] [-a ADDR] [-c CAP] [-k POOL]"
-		 " [-t IDLE] [-d BASEDIR] [-b BOOT] [-S TCPSPLICE] [-m MASKS]\n");
+	gate_usage (stderr);
 	return 2;
       }
 
@@ -953,7 +1240,17 @@ main (int argc, char **argv)
     tcpsplice = getenv ("SUBHURD_TCPSPLICE") ?: "/var/lib/subhurds/bin/tcpsplice";
   if (! mask_file)
     mask_file = getenv ("SUBHURD_MASK_FILE");
+  if (! allowlist)
+    allowlist = getenv ("SUBHURD_GATE_ALLOWLIST");
   {
+    const char *rl = getenv ("SUBHURD_GATE_RATELIMIT");
+    if (rl && *rl && ratelimit_permin == DEF_RATELIMIT)
+      ratelimit_permin = atoi (rl);
+    const char *ht = getenv ("SUBHURD_GATE_HELLO_TIMEOUT");
+    if (ht && *ht && hello_timeout == DEF_HELLO)
+      hello_timeout = atoi (ht);
+    if (hello_timeout < 0)
+      hello_timeout = 0;
     const char *ms = getenv ("SUBHURD_MAXSLOTS");
     if (ms && *ms)
       {
@@ -1028,10 +1325,13 @@ main (int argc, char **argv)
       if (pid == 0)
 	{
 	  close (lfd);	/* refill never accepts; don't hold the socket */
+	  signal (SIGTERM, SIG_DFL);
+	  signal (SIGINT, SIG_DFL);
 	  refill (pool, cap);
 	}
       else if (pid > 0)
 	{
+	  refill_pid = pid;
 	  /* Record for the next gate's sweep (see there): if this
 	     gate is killed, the refill child orphans and keeps
 	     parking ephemerals unless the successor reaps it. */
@@ -1042,6 +1342,15 @@ main (int argc, char **argv)
 	}
     }
 
+  /* Drain handlers (see on_term): SIGTERM/SIGINT flag `draining`
+     instead of dying mid-session.  The accept loop notices, closes
+     the listen socket, kills refill (it must not park fresh
+     ephemerals during drain), waits for live handlers, and exits.
+     Handlers restore SIG_DFL so they do not inherit the flag. */
+  signal (SIGTERM, on_term);
+  signal (SIGINT, on_term);
+  signal (SIGHUP, on_term);
+
   /* Per-client handlers are forked children of the accept loop;
      without reaping they accumulate as zombies for the gate's whole
      lifetime.  SIG_IGN auto-reaps on POSIX/Hurd.  Set it only here,
@@ -1050,14 +1359,72 @@ main (int argc, char **argv)
      each handler child restores SIG_DFL before calling it.  */
   signal (SIGCHLD, SIG_IGN);
 
+  dump_status (cap, pool);
+
   for (;;)
     {
-      clientfd = accept (lfd, (struct sockaddr *) &peer, &plen);
-      if (clientfd < 0)
+      char peeraddr[64];
+      struct pollfd lpfd;
+      if (draining)
+	break;
+      lpfd.fd = lfd;
+      lpfd.events = POLLIN;
+      if (poll (&lpfd, 1, 1000) < 0)
 	{
 	  if (errno == EINTR)
 	    continue;
 	  break;
+	}
+      if (draining || ! (lpfd.revents & POLLIN))
+	continue;
+      plen = sizeof peer;
+      clientfd = accept (lfd, (struct sockaddr *) &peer, &plen);
+      if (clientfd < 0)
+	{
+	  if (errno == EINTR || errno == EAGAIN)
+	    continue;
+	  break;
+	}
+      inet_ntop (AF_INET, &peer.sin_addr, peeraddr, sizeof peeraddr);
+      /* Admin gates first (cheap, no boot burned): allowlist, then
+	 per-source rate.  Refusals close immediately with no handler
+	 fork, so a refused probe costs the gate nothing. */
+      if (! ip_allowed (peeraddr, allowlist))
+	{
+	  syslog (LOG_WARNING, "subhurd-gate: refused %s (allowlist)", peeraddr);
+	  close (clientfd);
+	  continue;
+	}
+      if (! rate_check (peeraddr, ratelimit_permin))
+	{
+	  syslog (LOG_WARNING, "subhurd-gate: refused %s (rate limit %d/min)",
+		  peeraddr, ratelimit_permin);
+	  close (clientfd);
+	  continue;
+	}
+      /* Hello bound: a connect-and-hold client (including a naive
+	 TCP health probe) must not burn a parked/cold boot until the
+	 idle timeout.  Wait for the client's first bytes here in the
+	 parent *before* forking the handler: no bytes within the
+	 hello window means drop.  A real ssh client sends its banner
+	 immediately, so the wait is normally already satisfied; the
+	 peek leaves the bytes for the splice. */
+      if (hello_timeout > 0)
+	{
+	  struct pollfd hpfd = { clientfd, POLLIN, 0 };
+	  int hr = poll (&hpfd, 1, hello_timeout * 1000);
+	  if (hr <= 0)
+	    {
+	      syslog (LOG_INFO, "subhurd-gate: dropped silent %s (hello timeout %ds)",
+		      peeraddr, hello_timeout);
+	      close (clientfd);
+	      continue;
+	    }
+	  if (recv (clientfd, &peeraddr[0], 1, MSG_PEEK | MSG_DONTWAIT) == 0)
+	    {
+	      close (clientfd);
+	      continue;
+	    }
 	}
       if (fork () == 0)
 	{
@@ -1065,11 +1432,54 @@ main (int argc, char **argv)
 	  /* Undo the parent's auto-reap: handle_client waitpids its
 	     own children, which SIG_IGN would turn into ECHILD.  */
 	  signal (SIGCHLD, SIG_DFL);
+	  signal (SIGTERM, SIG_DFL);
+	  signal (SIGINT, SIG_DFL);
+	  signal (SIGHUP, SIG_DFL);
 	  handle_client (clientfd, idle, cap);
+	  dump_status (cap, pool);
 	  close (clientfd);
 	  _exit (0);
 	}
       close (clientfd);
+      dump_status (cap, pool);
+    }
+
+  if (draining)
+    {
+      syslog (LOG_INFO, "subhurd-gate: draining (SIGTERM)...");
+      close (lfd);
+      if (refill_pid > 0)
+	{
+	  char refillpid_path[600];
+	  kill (refill_pid, SIGTERM);
+	  /* Refill may be blocked in a boot; give it a grace window,
+	     then KILL.  (Its parked ephemerals are swept by the next
+	     gate startup, which already handles orphans.) */
+	  int i;
+	  for (i = 0; i < 50 && kill (refill_pid, 0) == 0; i++)
+	    usleep (100000);
+	  if (kill (refill_pid, 0) == 0)
+	    kill (refill_pid, SIGKILL);
+	  snprintf (refillpid_path, sizeof refillpid_path,
+		    "%s/.gate-refill.pid", base_dir);
+	  unlink (refillpid_path);
+	}
+      /* Wait for live handlers: SIGCHLD is SIG_IGN (auto-reap), so
+	 poll count_running for ephemerals instead.  Parked ones are
+	 not handlers' sessions; stop when only parked (or none)
+	 remain.  Bounded so a wedged handler cannot hang drain
+	 forever. */
+      {
+	int i;
+	for (i = 0; i < 120; i++)
+	  {
+	    if (count_running () <= count_parked ())
+	      break;
+	    usleep (500000);
+	  }
+      }
+      dump_status (cap, pool);
+      syslog (LOG_INFO, "subhurd-gate: drained, exiting");
     }
   return 0;
 }

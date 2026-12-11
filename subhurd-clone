@@ -1,0 +1,146 @@
+#!/bin/bash
+# subhurd-clone SRC NEWNAME: fork SRC's upper into a new persistent
+# subhurd NEWNAME (own slot/IP/port, own upper copy).
+#
+# SRC may be a live subhurd name (its stopped upper is copied; a
+# running SRC is refused for the same torn-copy reason as
+# subhurd-snapshot) or a snapshot stamp SRC=NAME:STAMP (forked from
+# the snapshot taken by subhurd-snapshot).  The fork is a fresh
+# identity: the clone's upper gets its /etc/subhurd-id removed (so
+# first boot re-masks/re-identifies instead of believing it is SRC)
+# and its hostname re-seeded from NEWNAME by subhurd-init's normal
+# first-boot path.  Config is a NEW record (fresh slot claim,
+# default IP/port, mode persistent, created now): cloning never
+# shares SRC's slot/IP/port.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+SNAPROOT=${SUBHURD_SNAPSHOT_DIR:-$BASE/.snapshots}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-clone SRC NEWNAME
+Fork SRC (a stopped subhurd, or NAME:STAMP snapshot) into a new
+persistent subhurd NEWNAME with its own slot/IP/port and upper copy.
+The clone is stopped: start it with `subhurd-start NEWNAME`.
+EOF
+}
+
+valid_name () {
+  case "$1" in
+    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+SRC=${1:-}
+NEW=${2:-}
+[ -n "$SRC" ] && [ -n "$NEW" ] || { usage >&2; exit 2; }
+[ $# -eq 2 ] || { usage >&2; exit 2; }
+valid_name "$NEW" || { echo "subhurd-clone: bad NEWNAME: $NEW" >&2; exit 2; }
+case "$NEW" in
+  eph-*) echo "subhurd-clone: NEWNAME must not be ephemeral (eph-*)" >&2; exit 2 ;;
+esac
+
+# Resolve SRC to an upper directory.
+SRCNAME=$SRC
+STAMP=
+case "$SRC" in
+  *:*) SRCNAME=${SRC%%:*}; STAMP=${SRC#*:} ;;
+esac
+valid_name "$SRCNAME" || { echo "subhurd-clone: bad SRC: $SRC" >&2; exit 2; }
+case "$STAMP" in
+  ''|*[!a-zA-Z0-9_-]*) [ -n "$STAMP" ] && { echo "subhurd-clone: bad snapshot stamp: $STAMP" >&2; exit 2; } ;;
+esac
+
+if [ -n "$STAMP" ]; then
+  SRCUPPER=$SNAPROOT/$SRCNAME/$STAMP/upper
+  [ -d "$SRCUPPER" ] || { echo "subhurd-clone: no snapshot $SRCNAME:$STAMP (see 'subhurd-snapshot --list $SRCNAME')" >&2; exit 1; }
+else
+  SRCDIR=$BASE/$SRCNAME
+  [ -d "$SRCDIR" ] || { echo "subhurd-clone: no such subhurd $SRCNAME" >&2; exit 1; }
+  if [ -f "$SRCDIR/pids/boot" ] && kill -0 "$(cat "$SRCDIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
+    echo "subhurd-clone: $SRCNAME is running; stop it first (subhurd-stop $SRCNAME)" >&2
+    exit 1
+  fi
+  SRCUPPER=$STORE/upper/$SRCNAME
+  [ -d "$SRCUPPER" ] || { echo "subhurd-clone: $SRCNAME has no upper yet (never booted)" >&2; exit 1; }
+fi
+
+NEWDIR=$BASE/$NEW
+[ ! -e "$NEWDIR" ] || { echo "subhurd-clone: $NEW already exists (subhurd-del it first, or pick another name)" >&2; exit 1; }
+[ ! -e "$STORE/upper/$NEW" ] || { echo "subhurd-clone: upper for $NEW already exists; refusing to overwrite" >&2; exit 1; }
+
+# Claim the lowest free slot the same way subhurd-add does (mkdir
+# atomic; skip slot 5 = top-level IP; reclaim a dead owner's slot).
+MAXSLOTS=${SUBHURD_MAXSLOTS:-63}
+case "$MAXSLOTS" in
+  ''|*[!0-9]*) echo "subhurd-clone: invalid SUBHURD_MAXSLOTS: $MAXSLOTS" >&2; exit 2 ;;
+esac
+SLOT=
+for i in $(seq 1 "$MAXSLOTS"); do
+  [ "$i" = 5 ] && continue
+  if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; break; fi
+  for d in "$BASE"/*/; do
+    [ -f "$d/config" ] || continue
+    oslot=$(awk '/^slot /{print $2}' "$d/config")
+    [ "$oslot" = "$i" ] || continue
+    if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot" 2>/dev/null)" 2>/dev/null; then
+      break
+    fi
+    [ -f "$d/stopped" ] && break
+    rmdir "$BASE/.slots/$i" 2>/dev/null || true
+    if mkdir "$BASE/.slots/$i" 2>/dev/null; then SLOT=$i; fi
+    break
+  done
+  [ -n "$SLOT" ] && break
+done
+[ -n "$SLOT" ] || { echo "subhurd-clone: no free slots (1..$MAXSLOTS exhausted)" >&2; exit 1; }
+
+IP=10.0.2.$((SLOT + 10))
+PORT=$((2200 + SLOT))
+mkdir -p "$NEWDIR/pids" || { rmdir "$BASE/.slots/$SLOT" 2>/dev/null || true; exit 1; }
+printf 'name %s\nslot %s\nip %s\nmux eth0m/%s\nport %s\nmode persistent\ncreated %s\ncloned-from %s\n' \
+  "$NEW" "$SLOT" "$IP" "$SLOT" "$PORT" "$(date +%s)" "${SRCNAME}${STAMP:+:$STAMP}" > "$NEWDIR/config"
+
+# Fork the upper (real files/dirs/symlinks only, see below);
+# then drop the identity
+# marker so the clone re-identifies on first boot instead of
+# believing it is SRC (hostname/host keys are re-seeded by
+# subhurd-init; ssh host keys in the upper are SRC's, removed with
+# the marker's sibling key files is overreach: only the marker is
+# the identity contract, the rest is user state the fork carries).
+mkdir -p "$STORE/upper/$NEW" || exit 1
+# Same live-translator-node hazard as subhurd-snapshot: copy only
+# real files/dirs/symlinks, skip nodes whose translators are gone.
+( cd "$SRCUPPER" && perl -e 'alarm(60); exec @ARGV' timeout 0 find . -xdev \( -type f -o -type l -o -type d \) -print 2>/dev/null \
+    | while IFS= read -r rel; do
+        # find emits ./etc/... or etc/... and '.' for the root:
+        # strip either prefix, skip the root dir itself, and skip
+        # any nested repeat (etc/etc) a prior bad copy may hold.
+        rel=${rel#./}
+        case "$rel" in ''|.|./*) continue ;; proc|proc/*|servers|servers/*|run|run/*) continue ;; esac
+        # skip a path whose first component repeats (etc/etc/...)
+        case "$rel" in
+          */*) first=${rel%%/*}; rest=${rel#*/}; case "$rest" in "$first"|"$first"/*) continue ;; esac ;;
+        esac
+        if [ -d "$SRCUPPER/$rel" ] && [ ! -L "$SRCUPPER/$rel" ]; then
+          mkdir -p "$STORE/upper/$NEW/$rel"
+        else
+          mkdir -p "$STORE/upper/$NEW/$(dirname "$rel")"
+          cp -a "$SRCUPPER/$rel" "$STORE/upper/$NEW/$rel" 2>/dev/null || true
+        fi
+      done ) || {
+  echo "subhurd-clone: upper copy failed; removing partial clone" >&2
+  rm -rf "$NEWDIR" "$STORE/upper/$NEW"
+  rmdir "$BASE/.slots/$SLOT" 2>/dev/null || true
+  exit 1
+}
+rm -f "$STORE/upper/$NEW/etc/subhurd-id"
+
+printf 'stopped %s\n' "$(date +%s)" > "$NEWDIR/stopped"
+echo "cloned $SRCNAME${STAMP:+:$STAMP} -> $NEW (slot $SLOT ip $IP port $PORT, stopped)"
+echo "start it with: subhurd-start $NEW"

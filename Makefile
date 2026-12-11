@@ -46,7 +46,10 @@ LIBDIR = $(PREFIX)/lib
 TOOLS = tcpsplice subhurd-gate subhurd-init subhurd-overlay-mount
 TOOL_BINS = $(addprefix build/,$(TOOLS))
 SCRIPTS = subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
-	  subhurd-net-setup subhurd-teardown
+	  subhurd-net-setup subhurd-teardown subhurd-stop subhurd-start \
+	  subhurd-restart subhurd-status subhurd-logs subhurd-console \
+	  subhurd-snapshot subhurd-clone subhurd-rename subhurd-config \
+	  subhurd-gc
 GEN_HDR = build/gen/run_hook.h
 TEST_BINS = build/tests/test-init build/tests/test-init-helpers build/tests/test-gate
 
@@ -126,6 +129,7 @@ check: all $(TEST_BINS)
 	@for s in $(SCRIPTS); do sh -n $$s || exit 1; done
 	@sh -n subhurd.boot || exit 1
 	@echo "sh -n: OK"
+	bash tests/test-shell.sh
 	@file $(TOOL_BINS) $(BOOT) | sed 's/, BuildID.*//'
 	@echo "Hurd ELF only; the run gates (tests, boot, ssh) need the VM"
 

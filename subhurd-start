@@ -1,0 +1,47 @@
+#!/bin/bash
+# subhurd-start NAME: start a stopped persistent subhurd.
+# Thin wrapper over subhurd-add's restart-in-place path for an
+# existing record: the slot/IP/port reservation and upper are
+# reused (subhurd-stop preserved them), so this is `subhurd-add
+# NAME` with the lifecycle name operators expect from other VM
+# tools.  Running NAME is reported, not rebooted; unknown NAME is
+# an explicit subhurd-add (same as `subhurd-add NAME`).
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-start NAME
+Start NAME (a stopped persistent subhurd), reusing its reserved
+slot/IP/port and upper.  Equivalent to `subhurd-add NAME`.
+EOF
+}
+
+NAME=${1:-}
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-start: bad NAME: $NAME" >&2; exit 2 ;;
+esac
+case "$NAME" in
+  eph-*) echo "subhurd-start: $NAME is ephemeral (gate-owned); it has no persistent lifecycle" >&2; exit 1 ;;
+esac
+DIR=$BASE/$NAME
+
+# subhurd-add clears the stopped marker itself would be ideal, but
+# add knows nothing about it; clear here so list/status stop
+# reporting `stopped` the moment a start is attempted.  On a failed
+# start the marker is restored by noting add's exit below.
+WAS_STOPPED=
+[ -f "$DIR/stopped" ] && WAS_STOPPED=1
+rm -f "$DIR/stopped"
+
+"$BASE/bin/subhurd-add" "$NAME"
+rc=$?
+if [ $rc -ne 0 ] && [ -n "$WAS_STOPPED" ]; then
+  printf 'stopped %s\n' "$(date +%s)" > "$DIR/stopped"
+fi
+exit $rc

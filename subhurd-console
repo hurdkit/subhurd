@@ -1,0 +1,67 @@
+#!/bin/bash
+# subhurd-console NAME [-f] [-n LINES]: attach to a subhurd's console
+# without SSH.
+#
+# There is no separate console device to open on Hurd here: `boot`
+# runs with its stdio redirected to $BASE/<NAME>/console.log
+# (subhurd-boot), and that file is the console stream (boot output
+# plus subhurd-init diagnostics on stderr).  So attaching means
+# viewing that log; -f (the default here, since an attach is
+# normally a live view) tails it.  Use Ctrl-C (or q with tail) to
+# detach; the subhurd keeps running.
+#
+# Input is not forwarded: `boot` reads /dev/console, the top-level
+# console, so typing here would go to the top level, not the child.
+# That is a boot-stdio limitation, recorded rather than faked:
+# use SSH (subhurd-start prints the ssh command) for an interactive
+# session.  This tool exists for the debugging case: watch a boot
+# that never reaches sshd, without an SSH login to fail first.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-console NAME [-f] [-n LINES]
+Attach to NAME's console (its boot console stream; read-only).
+-f tails live (default); without -f prints the last LINES (default 50).
+EOF
+}
+
+NAME=
+FOLLOW=1
+LINES=50
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -f|--follow) FOLLOW=1; shift ;;
+    --no-follow|-n) if [ "$1" = -n ]; then LINES=$2; shift 2; else FOLLOW=; shift; fi ;;
+    -n*) LINES=${1#-n}; shift ;;
+    --lines) LINES=$2; shift 2 ;;
+    --lines=*) LINES=${1#--lines=}; shift ;;
+    --) shift; [ $# -gt 0 ] && NAME=$1 && shift ;;
+    -*) usage >&2; exit 2 ;;
+    *) [ -z "$NAME" ] || { usage >&2; exit 2; }; NAME=$1; shift ;;
+  esac
+done
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+case "$LINES" in
+  ''|*[!0-9]*) echo "subhurd-console: bad -n value: $LINES" >&2; exit 2 ;;
+esac
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-console: bad NAME: $NAME" >&2; exit 2 ;;
+esac
+DIR=$BASE/$NAME
+LOG=$DIR/console.log
+
+[ -d "$DIR" ] || { echo "subhurd-console: no such subhurd $NAME" >&2; exit 1; }
+if [ ! -f "$LOG" ]; then
+  echo "subhurd-console: no console log for $NAME yet (not booted? boot creates $LOG)" >&2
+  exit 1
+fi
+
+echo "subhurd-console: $NAME console (read-only attach; Ctrl-C to detach, SSH for input)" >&2
+if [ -n "$FOLLOW" ]; then
+  exec tail -F -n "$LINES" "$LOG"
+else
+  exec tail -n "$LINES" "$LOG"
+fi

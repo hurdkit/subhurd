@@ -188,6 +188,16 @@ main (int argc, char **argv)
   signal (SIGPIPE, SIG_IGN);
   signal (SIGCHLD, SIG_IGN);
 
+  if (argc >= 2 && (! strcmp (argv[1], "-h") || ! strcmp (argv[1], "--help")))
+    {
+      printf ("usage: tcpsplice -l IP:PORT IP:PORT\n"
+	      "       tcpsplice IP:PORT\n"
+	      "Pipe one TCP stream to another.  Listen mode accepts\n"
+	      "per-connection and splices to IP:PORT (connecting per\n"
+	      "client tolerates subhurd reboots).  Stdio mode splices\n"
+	      "stdin/stdout to IP:PORT (the gatekeeper bridge).\n");
+      return 0;
+    }
   if (argc == 4 && ! strcmp (argv[1], "-l"))
     listen_mode = 1;
   else if (argc != 2)

@@ -263,12 +263,26 @@ main (int argc, char **argv)
   struct mount_cookie mc;
   error_t err;
 
-  if (argc != 2)
+  const char *lowerdir_path = NULL;
+  if (argc != 2 && argc != 3)
     {
-      fprintf (stderr, "usage: subhurd-overlay-mount NAME\n");
+      fprintf (stderr, "usage: subhurd-overlay-mount NAME [--lowerdir=PATH]\n");
       return 2;
     }
   name = argv[1];
+  if (argc == 3)
+    {
+      /* Explicit lower (nesting): PATH is looked up under CRDIR and
+	 handed to the translator as its CRDIR port with
+	 --lowerdir=/ under it.  Without it, CRDIR itself is the lower
+	 (the historical top-level-only behaviour). */
+      if (strncmp (argv[2], "--lowerdir=", 11) != 0 || !argv[2][11])
+	{
+	  fprintf (stderr, "usage: subhurd-overlay-mount NAME [--lowerdir=PATH]\n");
+	  return 2;
+	}
+      lowerdir_path = argv[2] + 11;
+    }
   if (!*name || strchr (name, '/') || !strcmp (name, ".")
       || !strcmp (name, ".."))
     {
@@ -427,7 +441,19 @@ main (int argc, char **argv)
   memset (ports, 0, sizeof ports);
   memset (ints, 0, sizeof ints);
   memset (fds, 0, sizeof fds);
-  ports[INIT_PORT_CRDIR] = getcrdir ();   /* top-level root: --lowerdir=/ */
+  if (lowerdir_path)
+    {
+      /* Resolve the explicit lower under CRDIR; the translator then
+	 sees it as CRDIR with --lowerdir=/ (the path form overlayfs
+	 resolves under its task CRDIR).  This is what makes nesting
+	 explicit instead of accidental-CRDIR. */
+      file_t lower_root = file_name_lookup (lowerdir_path, 0, 0);
+      if (lower_root == MACH_PORT_NULL)
+	error (1, errno, "open lowerdir %s", lowerdir_path);
+      ports[INIT_PORT_CRDIR] = lower_root;
+    }
+  else
+    ports[INIT_PORT_CRDIR] = getcrdir ();   /* top-level root: --lowerdir=/ */
   ports[INIT_PORT_CWDIR] = sealed_store; /* sealed store: --*-under base */
   ports[INIT_PORT_AUTH] = getauth ();
   /* Detach the translator's stdio from ours: the caller is usually

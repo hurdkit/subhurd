@@ -9,8 +9,22 @@
 set -u
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-del NAME
+Stop and delete NAME: processes, overlay mount, per-subhurd
+directory, sealed-store upper/work and its slot reservation.
+To keep the upper around a stop, use subhurd-stop instead.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
 NAME=${1:-}
-[ -n "$NAME" ] || { echo "usage: subhurd-del NAME" >&2; exit 2; }
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+[ $# -eq 1 ] || { usage >&2; exit 2; }
 # NAME becomes rm -rf paths under $BASE/$STORE: refuse traversal.
 case "$NAME" in
   ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-del: bad NAME: $NAME" >&2; exit 2 ;;

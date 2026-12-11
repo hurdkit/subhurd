@@ -1,0 +1,59 @@
+#!/bin/bash
+# subhurd-stop NAME: stop a persistent subhurd without deleting it.
+# The upper, config, slot reservation and IP/port allocation all
+# survive (unlike subhurd-del): NAME can be brought back with
+# subhurd-start (or subhurd-add NAME, which restarts a stopped
+# record in place).  Ephemeral (eph-*) subhurds are gate-owned and
+# have no lifecycle of their own: refuse them here.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-stop NAME
+Stop NAME without deleting its upper, config or slot/IP/port
+reservation.  Bring it back with `subhurd-start NAME`.
+EOF
+}
+
+NAME=${1:-}
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+# NAME becomes paths under $BASE/$STORE: refuse traversal.
+case "$NAME" in
+  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-stop: bad NAME: $NAME" >&2; exit 2 ;;
+esac
+case "$NAME" in
+  eph-*) echo "subhurd-stop: $NAME is ephemeral (gate-owned); stop the gate session instead" >&2; exit 1 ;;
+esac
+DIR=$BASE/$NAME
+
+[ -d "$DIR" ] || { echo "subhurd-stop: no such subhurd $NAME" >&2; exit 1; }
+[ -f "$DIR/config" ] || { echo "subhurd-stop: $NAME has no config (incomplete create?); run subhurd-del $NAME to clean up" >&2; exit 1; }
+
+# Already stopped (no live boot or splice pid): idempotent success,
+# matching subhurd-add's already-running report.
+live=
+for pf in boot splice; do
+  if [ -f "$DIR/pids/$pf" ]; then
+    p=$(cat "$DIR/pids/$pf" 2>/dev/null)
+    case "$p" in ''|*[!0-9]*) ;; *) [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null && live=1 ;; esac
+  fi
+done
+if [ -z "$live" ]; then
+  echo "$NAME already stopped"
+  exit 0
+fi
+
+# Shared stop order via subhurd-teardown --keep-upper: processes and
+# the overlay mount go away, $DIR/config/slot/upper are preserved.
+"$BASE/bin/subhurd-teardown" "$NAME" --keep-upper
+
+# Record the stop so subhurd-list/status report `stopped` rather
+# than guessing from pidfiles (a leftover stale pidfile after a
+# crash still reads as stale there, which is the useful signal).
+printf 'stopped %s\n' "$(date +%s)" > "$DIR/stopped"
+echo "subhurd $NAME stopped (upper, config and slot preserved; restart with 'subhurd-start $NAME')"

@@ -72,9 +72,26 @@ subhurd-add demo
 subhurd-list
 ssh -p <port> localhost
 
+subhurd-status demo         # health check (sshd answering), exit 0 iff running
+subhurd-stop demo           # stop, keeping upper/config/slot reservation
+subhurd-start demo          # start again on the same slot/IP/port
+subhurd-logs demo           # console + hook logs in one place
+subhurd-console demo        # read-only attach to the boot console stream
+
 subhurd-diff demo           # snapshot of changes (optional)
+subhurd-snapshot demo v1    # copy a stopped upper to .snapshots/
+subhurd-clone demo:STAMP fork1  # fork a snapshot into a new subhurd
+subhurd-rename demo demo2   # rename a stopped subhurd
+subhurd-config demo port=2210  # edit slot/ip/port on a stopped subhurd
+subhurd-gc                  # reclaim orphaned ephemerals/uppers/slots
+
 subhurd-del demo            # stop and remove the subhurd and its upper
 ```
+
+Every management script accepts `--help`. Lifecycle (`stop` /
+`start` / `restart`) preserves the upper, config and slot/IP/port
+reservation; `status` probes the sshd banner (see [Management
+scripts and state](#management-scripts-and-state)).
 
 `subhurd-add` claims a slot, records configuration, boots the subhurd, and
 waits for its SSH service. Names may contain lowercase letters, digits, and
@@ -237,7 +254,11 @@ flowchart TB
 - `tcpsplice.c` - TCP splice helper for persistent forwarding (listen mode) and
   gatekeeper connections (stdio mode).
 - `subhurd-add`, `subhurd-del`, `subhurd-list`, `subhurd-boot`,
-  `subhurd-diff`, `subhurd-net-setup` - management and runtime scripts.
+  `subhurd-diff`, `subhurd-net-setup`, `subhurd-teardown`,
+  `subhurd-stop`, `subhurd-start`, `subhurd-restart`, `subhurd-status`,
+  `subhurd-logs`, `subhurd-console`, `subhurd-snapshot`, `subhurd-clone`,
+  `subhurd-rename`, `subhurd-config`, `subhurd-gc` - management and
+  runtime scripts (all accept `--help`).
 - `subhurd.boot` - boot script used by `boot` (runs `ext2fs` with
   `/hurd/subhurd-init` as the boot init program).
 - `tests/` - `smoke.py` (full-stack overlay gate on a throwaway VM)
@@ -430,11 +451,73 @@ subhurd-del NAME
   startup timeout, `subhurd-add` exits with an error. Inspect recorded state and
   clean up with `subhurd-del NAME` if needed.
 - **`subhurd-list`:** reports entries from per-subhurd `config` files and shows
-  a PID-based state (`running` or `stale`), not a full health check. A
-  `stale` entry’s slot (`.slots/<n>`) is reclaimed automatically by the
+  a PID-based state (`running` / `stopped` / `stale`), not a full health
+  check. Only the boot pid counts as running (a live splice alone no longer
+  does). A `stale` entry’s slot (`.slots/<n>`) is reclaimed automatically by the
   next `subhurd-add` that needs a free slot; restart a stale subhurd
   with `subhurd-add NAME` (no recreation), or remove it with
   `subhurd-del NAME`.
+- **Lifecycle `stop` / `start` / `restart`:** `subhurd-stop NAME` stops
+  NAME via the shared teardown order but preserves its upper, config
+  and slot/IP/port reservation (writing a `$BASE/<NAME>/stopped`
+  marker); `subhurd-start NAME` restarts it in place on the same
+  reservation (`subhurd-add NAME` does the same). Ephemeral (`eph-*`)
+  subhurds are gate-owned and refused.
+- **`subhurd-status NAME`:** health check distinct from `list`'s
+  pidfile guess: reports slot/IP/port, boot/splice/overlay liveness
+  and whether sshd answers (banner probe), with state
+  `running` / `degraded` (boot live, sshd silent) / `stale` /
+  `stopped`. Exits 0 only when running.
+- **`subhurd-logs NAME` / `subhurd-console NAME`:** one accessor for
+  the scattered logs. `subhurd-boot` now appends the boot console
+  stream to `$BASE/<NAME>/console.log` (subhurd-init's diagnostics go
+  there, not the shared top-level console); `subhurd-logs` prints
+  that plus the child's hook logs (`var/log/nullhook.log`,
+  `watchdog.log` read under the overlay mount) and the top-level gate
+  log. `subhurd-console` is a read-only live attach (tail) to the
+  same stream; input is not forwarded (SSH remains the interactive
+  path).
+- **Data management:** `subhurd-snapshot NAME [LABEL]` copies a
+  *stopped* upper to `$BASE/.snapshots/<NAME>/<stamp>/` (`--list`
+  shows stamps; running subhurds are refused so the copy is never
+  torn). `subhurd-clone SRC|NAME:STAMP NEW` forks an upper into a
+  new persistent subhurd with its own slot/IP/port (identity marker
+  dropped, so the clone re-identifies on first boot; stopped until
+  started). First boot after a clone can wedge sshd sessions
+  (auth succeeds, channel dies empty); one `subhurd-stop`/`start`
+  warm cycle clears it. Copies exclude live translator/runtime
+  dirs (`proc/`, `servers/`, `run/`). `subhurd-rollback` in this
+  sense is: stop, replace the
+  upper with a snapshot's `upper/` copy, start.
+  `subhurd-rename OLD NEW` moves a stopped subhurd (dir, upper,
+  work, config name). `subhurd-config NAME [KEY=VALUE]` shows or
+  edits `slot`/`ip`/`port` on a stopped subhurd (slot moves claim
+  atomically). `subhurd-gc [--dry-run]` reclaims orphaned gate
+  ephemerals, unowned uppers and unclaimed slots; persistent stale
+  subhurds are reported, never deleted. Uppers still have no quota;
+  `subhurd-list` shows sizes.
+- **Nested boots (slice A):** `subhurd-add NAME --parent PARENT` boots
+  NAME over PARENT's merged overlay root via explicit `--lowerdir`
+  (own upper/slot/IP/port; parent recorded in config). Slice A
+  reachability is from *inside* the parent (ssh parent -> child IP);
+  top-level splice/gate reachability for nested children is slice B
+  (per-level subnet/mux). Gate ephemerals cannot be parents.
+- **Layering without nested boots:** upper-level composition from the
+  top level, e.g.::
+
+    subhurd-stop base
+    subhurd-snapshot base v1
+    subhurd-clone base:$(subhurd-snapshot --list base | head -1) mid
+    subhurd-start mid
+    # ... use/customize mid ...
+    subhurd-stop mid
+    subhurd-snapshot mid v2
+    subhurd-clone mid:$(subhurd-snapshot --list mid | head -1) leaf
+    subhurd-start leaf   # leaf is its own top-level subhurd
+
+  Each level there is a sibling top-level subhurd. True nested
+  booting (slice A) is above; per-level addressing/gate plumbing
+  (slice B) remains (see `stuff/missing.md` Nesting).
 - **`subhurd-del`:** stops the boot/splice helpers, goaways the overlay
   mount (`settrans -g`, overlay pid as backstop), removes the subhurd's
   directory AND its `upper/<name>`+`work/<name>`, and releases its slot.
@@ -484,6 +567,21 @@ Common options:
   `SUBHURD_BOOT`, `SUBHURD_TCPSPLICE` env vars)
 - `-m MASKS` - extra first-boot mask list applied to every ephemeral
   subhurd (also `SUBHURD_MASK_FILE`); see [Masking](#masking-identity-and-extra-files)
+- `-A ALLOWLIST` - comma-separated IPv4/prefix allowlist
+  (`SUBHURD_GATE_ALLOWLIST`); non-listed sources are refused before any
+  boot is burned. Empty allows all.
+- `-r PERMIN` - per-source connects/minute budget (0 = off,
+  `SUBHURD_GATE_RATELIMIT`), beyond the global `-c` cap.
+- `-e HELLO` - seconds to wait for the client's first bytes before
+  dropping a connect-and-hold (default 30, `SUBHURD_GATE_HELLO_TIMEOUT`):
+  a silent probe no longer burns a cold boot until idle timeout.
+- `-h` - usage.
+
+SIGTERM/SIGINT drains the gate (stops accepting, kills refill, waits
+for live handlers, exits) instead of orphaning them. A status dump
+(`$BASE/.gate-status`, refreshed on claim/teardown) lists ephemerals
+with slot/IP/state. Parked-claim splice failures retry once
+(re-probe + re-splice).
 
 The gateway defaults to localhost; expose it on another address/port only when
 you intend to accept connections there.

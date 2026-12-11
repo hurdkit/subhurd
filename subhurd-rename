@@ -1,0 +1,72 @@
+#!/bin/bash
+# subhurd-rename OLD NEW: rename a stopped persistent subhurd.
+# Dir, upper, work and config move together; the slot/IP/port
+# reservation is unchanged (the config's name line is rewritten).
+# Running subhurds are refused: renaming under a live overlay/boot
+# would strand pidfiles and the mount path.  Ephemeral (eph-*)
+# subhurds are gate-owned and refused.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-rename OLD NEW
+Rename stopped persistent subhurd OLD to NEW (upper, config and
+slot/IP/port reservation move with it).
+EOF
+}
+
+valid_name () {
+  case "$1" in
+    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+OLD=${1:-}
+NEW=${2:-}
+[ -n "$OLD" ] && [ -n "$NEW" ] || { usage >&2; exit 2; }
+[ $# -eq 2 ] || { usage >&2; exit 2; }
+valid_name "$OLD" || { echo "subhurd-rename: bad OLD: $OLD" >&2; exit 2; }
+valid_name "$NEW" || { echo "subhurd-rename: bad NEW: $NEW" >&2; exit 2; }
+case "$OLD" in
+  eph-*) echo "subhurd-rename: $OLD is ephemeral (gate-owned)" >&2; exit 1 ;;
+esac
+case "$NEW" in
+  eph-*) echo "subhurd-rename: NEW must not be ephemeral (eph-*)" >&2; exit 2 ;;
+esac
+[ "$OLD" != "$NEW" ] || { echo "subhurd-rename: OLD and NEW are the same" >&2; exit 2; }
+
+OLDDIR=$BASE/$OLD
+NEWDIR=$BASE/$NEW
+[ -d "$OLDDIR" ] || { echo "subhurd-rename: no such subhurd $OLD" >&2; exit 1; }
+[ ! -e "$NEWDIR" ] || { echo "subhurd-rename: $NEW already exists" >&2; exit 1; }
+[ ! -e "$STORE/upper/$NEW" ] || { echo "subhurd-rename: upper for $NEW already exists" >&2; exit 1; }
+
+if [ -f "$OLDDIR/pids/boot" ] && kill -0 "$(cat "$OLDDIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
+  echo "subhurd-rename: $OLD is running; stop it first (subhurd-stop $OLD)" >&2
+  exit 1
+fi
+
+mv "$OLDDIR" "$NEWDIR" || exit 1
+# Config name line follows the directory (slot/IP/port unchanged).
+awk -v n="$NEW" 'BEGIN{OFS=" "} $1=="name"{$2=n} {print}' "$NEWDIR/config" > "$NEWDIR/config.tmp" \
+  && mv "$NEWDIR/config.tmp" "$NEWDIR/config"
+if [ -d "$STORE/upper/$OLD" ]; then
+  mv "$STORE/upper/$OLD" "$STORE/upper/$NEW" || exit 1
+fi
+if [ -d "$STORE/work/$OLD" ]; then
+  mv "$STORE/work/$OLD" "$STORE/work/$NEW" || exit 1
+fi
+# The upper's identity marker still says OLD: subhurd-init's
+# hostname seeding keys off NAME at boot, so the next start
+# re-seeds /etc/hostname; the marker only gates masking.  Drop it
+# so a renamed subhurd cannot be mistaken for OLD by snapshot/clone
+# identity checks, matching subhurd-clone's fresh-identity rule.
+rm -f "$STORE/upper/$NEW/etc/subhurd-id"
+
+echo "renamed $OLD -> $NEW"

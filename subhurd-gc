@@ -1,0 +1,110 @@
+#!/bin/bash
+# subhurd-gc [--dry-run]: reclaim stale state that nothing owns.
+#
+# Sweeps, in order:
+#   1. eph-* dirs with no live boot pid and no live gate-owned
+#      session (orphaned ephemerals of a crashed gate): teardown
+#      (processes/mount) then rm dir + upper/work.  A live parked
+#      ephemeral (boot pid live) is never touched: that is the
+#      gate's pool, not garbage.
+#   2. orphaned upper/work dirs under the store with no $BASE/<name>
+#      record at all.
+#   3. slot dirs no live (or stopped) subhurd claims in its config.
+#
+# Persistent stale subhurds (boot dead, no stopped marker) are
+# REPORTED, not deleted: they may be crash victims worth restarting
+# via subhurd-add, and their upper is user data.  Delete those
+# explicitly with subhurd-del.  --dry-run prints what would go.
+set -u
+BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+DRY=
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-gc [--dry-run]
+Reclaim orphaned gate ephemerals, unowned uppers and unclaimed
+slots.  Persistent subhurds (even stale ones) are reported, never
+deleted.  --dry-run only prints what would be removed.
+EOF
+}
+
+for a in "$@"; do
+  case "$a" in
+    -h|--help) usage; exit 0 ;;
+    --dry-run) DRY=1 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+pid_live () { # pidfile
+  [ -f "$1" ] || return 1
+  p=$(cat "$1" 2>/dev/null)
+  case "$p" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null
+}
+
+# 1. Orphaned ephemerals.
+for d in "$BASE"/eph-*/; do
+  [ -d "$d" ] || continue
+  name=$(basename "$d")
+  if pid_live "$d/pids/boot"; then
+    continue
+  fi
+  if [ -n "$DRY" ]; then
+    echo "would remove orphaned ephemeral $name (upper $(du -sk "$STORE/upper/$name" 2>/dev/null | cut -f1) KiB)"
+  else
+    echo "removing orphaned ephemeral $name"
+    "$BASE/bin/subhurd-teardown" "$name" 2>/dev/null || true
+    rm -rf "$d" "$STORE/upper/$name" "$STORE/work/$name"
+  fi
+done
+
+# 2. Orphaned uppers (no record dir at all).
+for u in "$STORE"/upper/*/; do
+  [ -d "$u" ] || continue
+  name=$(basename "$u")
+  [ -d "$BASE/$name" ] && continue
+  if [ -n "$DRY" ]; then
+    echo "would remove orphaned upper $name ($(du -sk "$u" 2>/dev/null | cut -f1) KiB)"
+  else
+    echo "removing orphaned upper $name"
+    rm -rf "$u" "$STORE/work/$name"
+  fi
+done
+
+# 3. Unclaimed slots: build the claimed set from configs first.
+CLAIMED=" "
+for d in "$BASE"/*/; do
+  [ -f "$d/config" ] || continue
+  s=$(awk '/^slot /{print $2}' "$d/config")
+  case "$s" in ''|*[!0-9]*) continue ;; esac
+  CLAIMED="$CLAIMED$s "
+done
+for sdir in "$BASE"/.slots/*/; do
+  [ -d "$sdir" ] || continue
+  s=$(basename "$sdir")
+  case "$CLAIMED" in
+    *" $s "*) continue ;;
+  esac
+  if [ -n "$DRY" ]; then
+    echo "would release unclaimed slot $s"
+  else
+    echo "releasing unclaimed slot $s"
+    rmdir "$sdir" 2>/dev/null || true
+  fi
+done
+
+# Report (never delete) persistent stale subhurds.
+for d in "$BASE"/*/; do
+  [ -f "$d/config" ] || continue
+  name=$(basename "$d")
+  case "$name" in
+    eph-*|bin) continue ;;
+  esac
+  if ! pid_live "$d/pids/boot" && [ ! -f "$d/stopped" ]; then
+    echo "stale persistent $name: restart with 'subhurd-add $name' or delete with 'subhurd-del $name' (not gc'd)"
+  fi
+done
+
+exit 0

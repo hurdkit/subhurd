@@ -31,14 +31,34 @@
 # supported caller.
 set -e
 
+usage () {
+    cat <<'EOF'
+usage: subhurd-boot NAME SLOT IP [--mask-file=PATH] [--lowerdir=PATH]
+Boot NAME on SLOT with guest IP: start-or-reuse its overlay mount,
+generate the boot script, exec `boot` (console to console.log).
+--lowerdir=PATH nests NAME over PATH (default: TOP LEVEL root /).
+Internal: subhurd-add/gate call this; nested adds pass --lowerdir.
+EOF
+}
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+esac
 NAME=$1
 SLOT=$2
 IP=$3
 MASK_FILE=${SUBHURD_MASK_FILE:-}
+LOWERDIR=${SUBHURD_LOWERDIR:-}
 case "${4:-}" in
     --mask-file=*) MASK_FILE=${4#--mask-file=} ;;
+    --lowerdir=*) LOWERDIR=${4#--lowerdir=} ;;
     '') ;;
-    *) echo "usage: subhurd-boot NAME SLOT IP [--mask-file=PATH]" >&2; exit 2 ;;
+    *) usage >&2; exit 2 ;;
+esac
+case "${5:-}" in
+    --mask-file=*) MASK_FILE=${5#--mask-file=} ;;
+    --lowerdir=*) LOWERDIR=${5#--lowerdir=} ;;
+    '') ;;
+    *) usage >&2; exit 2 ;;
 esac
 BASE=${SUBHURD_BASE:-/var/lib/subhurds}
 MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
@@ -46,7 +66,7 @@ BOOTSTRAP=${SUBHURD_BOOTSTRAP:-$BASE/bootstrap.img}
 OVERLAY=${SUBHURD_OVERLAYFS:-/hurd/overlayfs}
 
 [ -n "$NAME" ] && [ -n "$SLOT" ] && [ -n "$IP" ] || {
-    echo "usage: subhurd-boot NAME SLOT IP [--mask-file=PATH]" >&2; exit 2; }
+    usage >&2; exit 2; }
 # NAME/IP/SLOT are sed-substituted into the pid-1 argv token: refuse
 # anything that could split the token or corrupt the sed program.
 case "$NAME" in
@@ -71,10 +91,17 @@ esac
 # whiteouts on a fresh upper, seals the store, and prints the mount
 # path.  An existing live mount is reused as-is (idempotent restart:
 # persistent uppers keep their masks, host keys and state).
-MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME") || {
-    echo "subhurd-boot: overlay mount failed for $NAME" >&2
-    exit 1
-}
+if [ -n "$LOWERDIR" ]; then
+    MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME" "--lowerdir=$LOWERDIR") || {
+        echo "subhurd-boot: overlay mount failed for $NAME (lower $LOWERDIR)" >&2
+        exit 1
+    }
+else
+    MOUNT=$("$BASE/bin/subhurd-overlay-mount" "$NAME") || {
+        echo "subhurd-boot: overlay mount failed for $NAME" >&2
+        exit 1
+    }
+fi
 [ -n "$MOUNT" ] || MOUNT=$MNT_ROOT/$NAME
 
 # No delta-seed step (retired) and no base-device derivation: the
@@ -120,8 +147,21 @@ grep -q '${subhurd\.' "$BOOTSCRIPT" && {
 # subhurd-net-setup --apply).  NOTE: the -c command line only feeds
 # ${kernel-command-line} (for /hurd/startup's own parsing);
 # subhurd-init's argv comes from the boot script line above.
+#
+# Console output goes to $BASE/<NAME>/console.log (appended across
+# restarts) so subhurd-logs/console have a per-subhurd record: with
+# output to /dev/console alone, every subhurd's serial output
+# interleaved on the top-level console and was lost per-name.  A
+# plain append redirect is deliberate: process substitution and
+# coproc are bash-only and this script runs under /bin/sh, and a
+# tee/fifo helper would outlive `exec` with no pidfile to reap it.
+# stdin still comes from /dev/console (boot is not interactive
+# today); subhurd-console attaches to the child's console device,
+# not to boot's stdin, and tails this log for the live view.
+mkdir -p "$BASE/$NAME"
+CONSOLE_LOG=$BASE/$NAME/console.log
 exec "$BASE/bin/boot" --file-root="$MOUNT" --boot-script "$BOOTSCRIPT" \
      -f eth0=/dev/eth0m/$SLOT \
      -c "root=pseudo-root subhurd.name=$NAME subhurd.ip=$IP" \
      -T file "$BOOTSTRAP" \
-     < /dev/console > /dev/console 2>&1
+     < /dev/console >> "$CONSOLE_LOG" 2>&1
