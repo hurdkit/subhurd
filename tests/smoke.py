@@ -437,13 +437,14 @@ def main():
             if args.no_deb:
                 step("deploy tools (scp loose files)")
                 guest_ssh(f"mkdir -p {BASE}/bin {BASE}/.slots {BASE}/mnt")
-                files = ["subhurd-add", "subhurd-del", "subhurd-list", "subhurd-boot",
-                         "subhurd-diff", "subhurd-export", "subhurd-apply",
-                         "subhurd-net-setup", "subhurd-teardown",
-                         "subhurd-stop", "subhurd-start", "subhurd-restart",
-                         "subhurd-status", "subhurd-logs", "subhurd-console",
-                         "subhurd-snapshot", "subhurd-clone", "subhurd-rename",
-                         "subhurd-config", "subhurd-gc", "subhurd-claim-slot",
+                files = ["tools/subhurd-add", "tools/subhurd-del", "tools/subhurd-list", "tools/subhurd-boot",
+                         "tools/subhurd-diff", "tools/subhurd-export", "tools/subhurd-apply",
+                         "tools/subhurd-net-setup", "tools/subhurd-teardown",
+                         "tools/subhurd-stop", "tools/subhurd-start", "tools/subhurd-restart",
+                         "tools/subhurd-status", "tools/subhurd-logs", "tools/subhurd-console",
+                         "tools/subhurd-snapshot", "tools/subhurd-clone", "tools/subhurd-rename",
+                         "tools/subhurd-config", "tools/subhurd-gc", "tools/subhurd-claim-slot",
+                         "lib/subhurd-lib.sh",
                          "build/tcpsplice",
                          "build/subhurd-gate", "build/subhurd-overlay-mount",
                          "build/hurd-boot/boot/boot"]
@@ -455,7 +456,7 @@ def main():
                      os.path.join(ROOT, "build/hurd-boot/boot/boot"),
                      f"root@127.0.0.1:{BASE}/bin/boot.real"], timeout=120)
                 run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
-                     os.path.join(ROOT, "subhurd.boot"),
+                     os.path.join(ROOT, "lib/subhurd.boot"),
                      f"root@127.0.0.1:{BASE}/subhurd.boot"], timeout=60)
                 run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
                      os.path.join(ROOT, "build/subhurd-init"),

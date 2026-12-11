@@ -7,8 +7,10 @@
 # and (this is a delete, not a stop) upper/<NAME> + work/<NAME> in
 # the sealed store.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -26,9 +28,7 @@ NAME=${1:-}
 [ -n "$NAME" ] || { usage >&2; exit 2; }
 [ $# -eq 1 ] || { usage >&2; exit 2; }
 # NAME becomes rm -rf paths under $BASE/$STORE: refuse traversal.
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-del: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-del: bad NAME: $NAME" >&2; exit 2; }
 DIR=$BASE/$NAME
 
 [ -d "$DIR" ] || { echo "subhurd-del: no such subhurd $NAME" >&2; exit 1; }

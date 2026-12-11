@@ -16,8 +16,10 @@
 # via subhurd-add, and their upper is user data.  Delete those
 # explicitly with subhurd-del.  --dry-run prints what would go.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 DRY=
 
 usage () {
@@ -36,13 +38,6 @@ for a in "$@"; do
     *) usage >&2; exit 2 ;;
   esac
 done
-
-pid_live () { # pidfile
-  [ -f "$1" ] || return 1
-  p=$(cat "$1" 2>/dev/null)
-  case "$p" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null
-}
 
 # Remove PATHS, goaway-ing any live translator nodes first.  An
 # upper left by a wedged/died boot can hold an active translator
@@ -95,7 +90,7 @@ remove_tree () { # path...
 for d in "$BASE"/eph-*/; do
   [ -d "$d" ] || continue
   name=$(basename "$d")
-  if pid_live "$d/pids/boot"; then
+  if subhurd_pid_live "$d/pids/boot"; then
     continue
   fi
   if [ -n "$DRY" ]; then
@@ -168,7 +163,7 @@ for d in "$BASE"/*/; do
   case "$name" in
     eph-*|bin) continue ;;
   esac
-  if ! pid_live "$d/pids/boot" && [ ! -f "$d/stopped" ]; then
+  if ! subhurd_pid_live "$d/pids/boot" && [ ! -f "$d/stopped" ]; then
     echo "stale persistent $name: restart with 'subhurd-add $name' or delete with 'subhurd-del $name' (not gc'd)"
   fi
 done

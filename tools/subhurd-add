@@ -13,8 +13,10 @@
 # there.  Ignored when restarting an already-masked subhurd (first
 # boot only -- the /etc/subhurd-id marker in the upper decides).
 set -e
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 NAME=
 IP=
@@ -86,13 +88,8 @@ case "$MASK_FILE" in
     echo "subhurd-add: --mask-file path contains unsafe characters: $MASK_FILE" >&2
     exit 2 ;;
 esac
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-add: bad NAME: $NAME" >&2; exit 2 ;;
-esac
-case "$PARENT" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-)
-    [ -n "$PARENT" ] && { echo "subhurd-add: bad --parent: $PARENT" >&2; exit 2; } ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-add: bad NAME: $NAME" >&2; exit 2; }
+[ -n "$PARENT" ] && { subhurd_valid_name "$PARENT" || { echo "subhurd-add: bad --parent: $PARENT" >&2; exit 2; }; }
 if [ -n "$PARENT" ]; then
   # Ephemeral parents are refused: gate-owned sessions are swept
   # on gate restart/idle timeout, so a child nested under one
@@ -309,7 +306,6 @@ fi
 # SLOT through the parent mount (see subhurd-boot).  Parent prep
 # below installs the 10.0.3.2 address BEFORE boot; a parent
 # without the mux (pre-full-B upper) fails here.
-MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
 PARENT_IP=
 PARENT_KEY=${SUBHURD_PARENT_KEY:-$BASE/parent.key}
 PARENT_PORT=

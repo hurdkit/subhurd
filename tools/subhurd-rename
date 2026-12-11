@@ -6,8 +6,10 @@
 # would strand pidfiles and the mount path.  Ephemeral (eph-*)
 # subhurds are gate-owned and refused.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -17,13 +19,6 @@ slot/IP/port reservation move with it).
 EOF
 }
 
-valid_name () {
-  case "$1" in
-    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
@@ -31,8 +26,8 @@ OLD=${1:-}
 NEW=${2:-}
 [ -n "$OLD" ] && [ -n "$NEW" ] || { usage >&2; exit 2; }
 [ $# -eq 2 ] || { usage >&2; exit 2; }
-valid_name "$OLD" || { echo "subhurd-rename: bad OLD: $OLD" >&2; exit 2; }
-valid_name "$NEW" || { echo "subhurd-rename: bad NEW: $NEW" >&2; exit 2; }
+subhurd_valid_name "$OLD" || { echo "subhurd-rename: bad OLD: $OLD" >&2; exit 2; }
+subhurd_valid_name "$NEW" || { echo "subhurd-rename: bad NEW: $NEW" >&2; exit 2; }
 case "$OLD" in
   eph-*) echo "subhurd-rename: $OLD is ephemeral (gate-owned)" >&2; exit 1 ;;
 esac

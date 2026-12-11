@@ -44,11 +44,11 @@
 #endif
 
 /* Runsystem hook text, embedded at build time from
-   hooks/runsystem.sh (see run_hook.h generation in the Makefile).
+   lib/runsystem.sh (see run_hook.h generation in the Makefile).
    Kept as a shell file so it can be linted with `sh -n` and read
    without C-string quoting; the Makefile regenerates run_hook.h
    whenever the shell file changes. */
-#include "run_hook.h"  /* generated: build/gen/run_hook.h (-I build/gen) */
+#include "run_hook.h"  /* generated: gen/run_hook.h (-I gen) */
 
 #define MARKER		"/etc/subhurd-id"
 
@@ -851,7 +851,7 @@ static void
 ensure_pfinet_hook (void)
 {
   static const char anchor[] = "exec ${init} ${single} -a";
-  /* Hook text lives in hooks/runsystem.sh, embedded via
+  /* Hook text lives in lib/runsystem.sh, embedded via
      run_hook.h as RUNSYSTEM_HOOK (see top of file). */
   /* No poke loop: SIGINTs to scripts blocked in RPCs corrupt their
      interruptible-RPC state (replies land on destroyed reply ports
@@ -975,7 +975,7 @@ ensure_ssh_probe_removed (void)
    fixed proc ships in the deb/image payload (today it is only
    deployed loose by smoke) and a dash A/B boot passes; delete
    together with the rcS pre-run and the procfs watchdog/warmup
-   in hooks/runsystem.sh, each in its own commit with smoke. */
+   in lib/runsystem.sh, each in its own commit with smoke. */
 static void
 ensure_bash_as_sh (void)
 {

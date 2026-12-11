@@ -1,4 +1,6 @@
 build/
+# Generated headers (run_hook.h): build output, never tracked.
+gen/
 # Local operator scratch (expect scripts, transfer helpers, chunk dirs):
 # never part of the tree, kept out so `git status` stays signal.
 *.exp

@@ -20,8 +20,10 @@
 # skipped).  Ephemeral (eph-*) names are accepted (their dir is the
 # record until the gate tears it down).
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -54,9 +56,7 @@ done
 case "$LINES" in
   ''|*[!0-9]*) [ -n "$LINES" ] && { echo "subhurd-logs: bad -n value: $LINES" >&2; exit 2; } ;;
 esac
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-logs: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-logs: bad NAME: $NAME" >&2; exit 2; }
 DIR=$BASE/$NAME
 MOUNT=$MNT_ROOT/$NAME
 

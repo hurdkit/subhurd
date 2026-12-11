@@ -39,10 +39,11 @@ exit 0
 EOS
 export SUBHURD_TEARDOWN_LOG=$T/teardown.log
 : > "$SUBHURD_TEARDOWN_LOG"
-cp "$ROOT/subhurd-claim-slot" "$SUBHURD_BASE/bin/subhurd-claim-slot"
+cp "$ROOT/lib/subhurd-lib.sh" "$SUBHURD_BASE/bin/subhurd-lib.sh"
+cp "$ROOT/tools/subhurd-claim-slot" "$SUBHURD_BASE/bin/subhurd-claim-slot"
 chmod +x "$SUBHURD_BASE/bin/subhurd-claim-slot"
 chmod +x "$SUBHURD_BASE/bin/subhurd-teardown"
-cp "$ROOT/subhurd-teardown" "$SUBHURD_BASE/bin/subhurd-teardown.real" 2>/dev/null || true
+cp "$ROOT/tools/subhurd-teardown" "$SUBHURD_BASE/bin/subhurd-teardown.real" 2>/dev/null || true
 # Lifecycle tools call $BASE/bin/subhurd-teardown; the stub above
 # is in place.  Other tools are invoked by absolute path.
 
@@ -66,107 +67,107 @@ for s in subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
          subhurd-net-setup subhurd-teardown subhurd-stop subhurd-start \
          subhurd-restart subhurd-status subhurd-logs subhurd-console \
          subhurd-snapshot subhurd-clone subhurd-rename subhurd-config subhurd-gc; do
-  bash "$ROOT/$s" --help >/dev/null 2>&1
+  bash "$ROOT/tools/$s" --help >/dev/null 2>&1
   rc=$?
   if [ $rc -eq 0 ]; then echo "ok: $s --help"; else echo "FAIL: $s --help rc=$rc"; FAILURES=$((FAILURES + 1)); fi
 done
 
 # --- name validation -------------------------------------------------
 mksub demo 1 10.0.2.11 23901 demo-host
-expect_rc 2 "status bad NAME traversal" bash "$ROOT/subhurd-status" '../etc'
-expect_rc 2 "stop bad NAME" bash "$ROOT/subhurd-stop" 'a/b'
-expect_rc 1 "status missing NAME" bash "$ROOT/subhurd-status" nosuch
-expect_rc 1 "rename missing OLD" bash "$ROOT/subhurd-rename" nosuch x
-expect_rc 2 "clone bad NEWNAME" bash "$ROOT/subhurd-clone" demo 'Bad Name'
+expect_rc 2 "status bad NAME traversal" bash "$ROOT/tools/subhurd-status" '../etc'
+expect_rc 2 "stop bad NAME" bash "$ROOT/tools/subhurd-stop" 'a/b'
+expect_rc 1 "status missing NAME" bash "$ROOT/tools/subhurd-status" nosuch
+expect_rc 1 "rename missing OLD" bash "$ROOT/tools/subhurd-rename" nosuch x
+expect_rc 2 "clone bad NEWNAME" bash "$ROOT/tools/subhurd-clone" demo 'Bad Name'
 
 # --- status/list state derivation ------------------------------------
-out=$(bash "$ROOT/subhurd-status" demo)
+out=$(bash "$ROOT/tools/subhurd-status" demo)
 case "$out" in *state\ degraded*) echo "ok: status live boot + no sshd = degraded";; *) echo "FAIL: status degraded: $out"; FAILURES=$((FAILURES+1));; esac
-bash "$ROOT/subhurd-status" demo >/dev/null 2>&1; rc=$?
+bash "$ROOT/tools/subhurd-status" demo >/dev/null 2>&1; rc=$?
 [ $rc -ne 0 ] && echo "ok: status degraded exits nonzero" || { echo "FAIL: status degraded rc=0"; FAILURES=$((FAILURES+1)); }
 
 echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
-out=$(bash "$ROOT/subhurd-status" demo)
+out=$(bash "$ROOT/tools/subhurd-status" demo)
 case "$out" in *state\ stale*) echo "ok: dead boot = stale";; *) echo "FAIL: stale: $out"; FAILURES=$((FAILURES+1));; esac
 
 # splice-alone must not read running in list
 echo $$ > "$SUBHURD_BASE/demo/pids/splice"
-out=$(bash "$ROOT/subhurd-list")
+out=$(bash "$ROOT/tools/subhurd-list")
 case "$out" in *"demo"*stale*) echo "ok: list splice-alone = stale";; *) echo "FAIL: list splice-alone: $out"; FAILURES=$((FAILURES+1));; esac
 
 # --- stop writes marker; start clears it (stubbed add) ---------------
 echo $$ > "$SUBHURD_BASE/demo/pids/boot"
-bash "$ROOT/subhurd-stop" demo >/dev/null
+bash "$ROOT/tools/subhurd-stop" demo >/dev/null
 [ -f "$SUBHURD_BASE/demo/stopped" ] && echo "ok: stop writes marker" || { echo "FAIL: stop marker"; FAILURES=$((FAILURES+1)); }
 grep -q -- "--keep-upper" "$SUBHURD_TEARDOWN_LOG" && echo "ok: stop passes --keep-upper" || { echo "FAIL: stop keep-upper"; FAILURES=$((FAILURES+1)); }
 # The stub teardown does not kill the pid (real teardown does);
 # simulate the kill so the stopped state is what is measured.
 echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
 echo 999999 > "$SUBHURD_BASE/demo/pids/splice"
-out=$(bash "$ROOT/subhurd-status" demo)
+out=$(bash "$ROOT/tools/subhurd-status" demo)
 case "$out" in *state\ stopped*) echo "ok: status stopped";; *) echo "FAIL: status stopped: $out"; FAILURES=$((FAILURES+1));; esac
-out=$(bash "$ROOT/subhurd-list")
+out=$(bash "$ROOT/tools/subhurd-list")
 case "$out" in *"demo"*stopped*) echo "ok: list stopped";; *) echo "FAIL: list stopped: $out"; FAILURES=$((FAILURES+1));; esac
 # second stop is idempotent
-expect_rc 0 "stop idempotent" bash "$ROOT/subhurd-stop" demo
+expect_rc 0 "stop idempotent" bash "$ROOT/tools/subhurd-stop" demo
 # eph refusal
 mkdir -p "$SUBHURD_BASE/eph-x"
-expect_rc 1 "stop refuses eph" bash "$ROOT/subhurd-stop" eph-x
-expect_rc 1 "start refuses eph" bash "$ROOT/subhurd-start" eph-x
+expect_rc 1 "stop refuses eph" bash "$ROOT/tools/subhurd-stop" eph-x
+expect_rc 1 "start refuses eph" bash "$ROOT/tools/subhurd-start" eph-x
 
 # --- config editing ----------------------------------------------------
 echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
-bash "$ROOT/subhurd-config" demo port=23910 >/dev/null
+bash "$ROOT/tools/subhurd-config" demo port=23910 >/dev/null
 grep -q '^port 23910' "$SUBHURD_BASE/demo/config" && echo "ok: config port edit" || { echo "FAIL: config port"; FAILURES=$((FAILURES+1)); }
-bash "$ROOT/subhurd-config" demo slot=9 >/dev/null
+bash "$ROOT/tools/subhurd-config" demo slot=9 >/dev/null
 grep -q '^slot 9' "$SUBHURD_BASE/demo/config" && grep -q '^mux eth0m/9' "$SUBHURD_BASE/demo/config" \
   && [ -d "$SUBHURD_BASE/.slots/9" ] && [ ! -d "$SUBHURD_BASE/.slots/1" ] \
   && echo "ok: config slot move claims/releases" || { echo "FAIL: config slot move"; FAILURES=$((FAILURES+1)); }
-expect_rc 2 "config bad slot 5" bash "$ROOT/subhurd-config" demo slot=5
+expect_rc 2 "config bad slot 5" bash "$ROOT/tools/subhurd-config" demo slot=5
 # Slot range tracks SUBHURD_MAXSLOTS (default 63): 64 refused by
 # default, allowed when the pool is raised.
-expect_rc 2 "config slot 64 refused at default pool" bash "$ROOT/subhurd-config" demo slot=64
-SUBHURD_MAXSLOTS=100 bash "$ROOT/subhurd-config" demo slot=64 >/dev/null \
+expect_rc 2 "config slot 64 refused at default pool" bash "$ROOT/tools/subhurd-config" demo slot=64
+SUBHURD_MAXSLOTS=100 bash "$ROOT/tools/subhurd-config" demo slot=64 >/dev/null \
   && grep -q '^slot 64' "$SUBHURD_BASE/demo/config" \
   && echo "ok: config slot 64 allowed at raised pool" || { echo "FAIL: config raised-pool slot"; FAILURES=$((FAILURES+1)); }
-bash "$ROOT/subhurd-config" demo slot=9 >/dev/null
+bash "$ROOT/tools/subhurd-config" demo slot=9 >/dev/null
 # claim-slot ceiling: 246 refused (245 = gate MAX_SLOTS).
-expect_rc 2 "claim-slot refuses MAXSLOTS 246" env SUBHURD_MAXSLOTS=246 bash "$ROOT/subhurd-claim-slot"
+expect_rc 2 "claim-slot refuses MAXSLOTS 246" env SUBHURD_MAXSLOTS=246 bash "$ROOT/tools/subhurd-claim-slot"
 # start on missing/incomplete records refuses before touching add.
-expect_rc 1 "start missing NAME" bash "$ROOT/subhurd-start" nosuch2
+expect_rc 1 "start missing NAME" bash "$ROOT/tools/subhurd-start" nosuch2
 mkdir -p "$SUBHURD_BASE/incomplete1"
-expect_rc 1 "start incomplete refuses" bash "$ROOT/subhurd-start" incomplete1
-expect_rc 2 "config unknown key" bash "$ROOT/subhurd-config" demo bogus=1
-bash "$ROOT/subhurd-config" demo layer-timeout=30 >/dev/null
+expect_rc 1 "start incomplete refuses" bash "$ROOT/tools/subhurd-start" incomplete1
+expect_rc 2 "config unknown key" bash "$ROOT/tools/subhurd-config" demo bogus=1
+bash "$ROOT/tools/subhurd-config" demo layer-timeout=30 >/dev/null
 grep -q '^layer-timeout 30' "$SUBHURD_BASE/demo/config" && echo "ok: config layer-timeout edit (appends line)" || { echo "FAIL: config layer-timeout"; FAILURES=$((FAILURES+1)); }
-bash "$ROOT/subhurd-config" demo layer-timeout=45 >/dev/null
+bash "$ROOT/tools/subhurd-config" demo layer-timeout=45 >/dev/null
 grep -q '^layer-timeout 45' "$SUBHURD_BASE/demo/config" && echo "ok: config layer-timeout rewrite" || { echo "FAIL: config layer-timeout rewrite"; FAILURES=$((FAILURES+1)); }
-expect_rc 2 "config bad layer-timeout" bash "$ROOT/subhurd-config" demo layer-timeout=-1
+expect_rc 2 "config bad layer-timeout" bash "$ROOT/tools/subhurd-config" demo layer-timeout=-1
 # running config refused
 echo $$ > "$SUBHURD_BASE/demo/pids/boot"
-expect_rc 1 "config refuses running" bash "$ROOT/subhurd-config" demo port=2211
+expect_rc 1 "config refuses running" bash "$ROOT/tools/subhurd-config" demo port=2211
 echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
 
 # --- snapshot: running refused, stopped ok, list -----------------------
 echo $$ > "$SUBHURD_BASE/demo/pids/boot"
-expect_rc 1 "snapshot refuses running" bash "$ROOT/subhurd-snapshot" demo
+expect_rc 1 "snapshot refuses running" bash "$ROOT/tools/subhurd-snapshot" demo
 echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
-bash "$ROOT/subhurd-snapshot" demo baseline >/dev/null
+bash "$ROOT/tools/subhurd-snapshot" demo baseline >/dev/null
 [ -d "$SUBHURD_BASE/.snapshots/demo" ] || { echo "FAIL: snapshot dir"; FAILURES=$((FAILURES+1)); }
 snap=$(ls "$SUBHURD_BASE/.snapshots/demo" | head -1)
 grep -q '^source demo' "$SUBHURD_BASE/.snapshots/demo/$snap/meta" && echo "ok: snapshot meta" || { echo "FAIL: snapshot meta"; FAILURES=$((FAILURES+1)); }
 grep -q demo-host "$SUBHURD_BASE/.snapshots/demo/$snap/upper/etc/hostname" && echo "ok: snapshot upper copied" || { echo "FAIL: snapshot copy"; FAILURES=$((FAILURES+1)); }
-bash "$ROOT/subhurd-snapshot" --list demo | grep -q baseline && echo "ok: snapshot --list label" || { echo "FAIL: snapshot list"; FAILURES=$((FAILURES+1)); }
+bash "$ROOT/tools/subhurd-snapshot" --list demo | grep -q baseline && echo "ok: snapshot --list label" || { echo "FAIL: snapshot list"; FAILURES=$((FAILURES+1)); }
 
 # --- clone from live-stopped and from snapshot -------------------------
-bash "$ROOT/subhurd-clone" demo fork1 >/dev/null
+bash "$ROOT/tools/subhurd-clone" demo fork1 >/dev/null
 [ -f "$STORE/upper/fork1/etc/hostname" ] && ! [ -f "$STORE/upper/fork1/etc/subhurd-id" ] \
   && echo "ok: clone drops identity marker" || { echo "FAIL: clone marker"; FAILURES=$((FAILURES+1)); }
 grep -q '^name fork1' "$SUBHURD_BASE/fork1/config" && echo "ok: clone config name" || { echo "FAIL: clone config"; FAILURES=$((FAILURES+1)); }
 clone_slot=$(awk '/^slot /{print $2}' "$SUBHURD_BASE/fork1/config")
 [ "$clone_slot" != 9 ] && echo "ok: clone gets own slot" || { echo "FAIL: clone slot shares"; FAILURES=$((FAILURES+1)); }
-expect_rc 1 "clone refuses existing NEW" bash "$ROOT/subhurd-clone" demo fork1
-bash "$ROOT/subhurd-clone" "demo:$snap" fork2 >/dev/null
+expect_rc 1 "clone refuses existing NEW" bash "$ROOT/tools/subhurd-clone" demo fork1
+bash "$ROOT/tools/subhurd-clone" "demo:$snap" fork2 >/dev/null
 [ -d "$STORE/upper/fork2" ] && echo "ok: clone from snapshot" || { echo "FAIL: clone snapshot"; FAILURES=$((FAILURES+1)); }
 # Regression: find emits ./etc/...; dest paths must strip the ./ or
 # the fork gains a bogus etc/etc/ tree and loses etc/hostname.
@@ -179,7 +180,7 @@ bash "$ROOT/subhurd-clone" "demo:$snap" fork2 >/dev/null
 mkdir -p "$STORE/upper/demo/var/log/sub" "$STORE/upper/demo/etc/pam.d"
 echo deeplog > "$STORE/upper/demo/var/log/sub/deep.log"
 echo pamcfg > "$STORE/upper/demo/etc/pam.d/sshd"
-bash "$ROOT/subhurd-clone" demo forkdeep >/dev/null
+bash "$ROOT/tools/subhurd-clone" demo forkdeep >/dev/null
 if [ ! -d "$STORE/upper/forkdeep/var/log/log" ] && [ ! -d "$STORE/upper/forkdeep/etc/pam.d/pam.d" ] \
    && grep -q deeplog "$STORE/upper/forkdeep/var/log/sub/deep.log" \
    && grep -q pamcfg "$STORE/upper/forkdeep/etc/pam.d/sshd"; then
@@ -188,15 +189,15 @@ else
   echo "FAIL: clone deep tree nesting (find shows:)"; find "$STORE/upper/forkdeep" 2>/dev/null | head -20
   FAILURES=$((FAILURES+1))
 fi
-expect_rc 1 "clone missing snapshot" bash "$ROOT/subhurd-clone" "demo:nosuchstamp" fork3
+expect_rc 1 "clone missing snapshot" bash "$ROOT/tools/subhurd-clone" "demo:nosuchstamp" fork3
 
 # --- rename --------------------------------------------------------------
-bash "$ROOT/subhurd-rename" fork1 renamed1 >/dev/null
+bash "$ROOT/tools/subhurd-rename" fork1 renamed1 >/dev/null
 grep -q '^name renamed1' "$SUBHURD_BASE/renamed1/config" && [ -d "$STORE/upper/renamed1" ] \
   && echo "ok: rename moves dir+upper+config" || { echo "FAIL: rename"; FAILURES=$((FAILURES+1)); }
 [ ! -e "$SUBHURD_BASE/fork1" ] && echo "ok: rename removes old" || { echo "FAIL: rename old remains"; FAILURES=$((FAILURES+1)); }
 echo $$ > "$SUBHURD_BASE/renamed1/pids/boot"
-expect_rc 1 "rename refuses running" bash "$ROOT/subhurd-rename" renamed1 other
+expect_rc 1 "rename refuses running" bash "$ROOT/tools/subhurd-rename" renamed1 other
 echo 999999 > "$SUBHURD_BASE/renamed1/pids/boot"
 
 # --- gc --------------------------------------------------------------------
@@ -205,10 +206,10 @@ echo 999999 > "$SUBHURD_BASE/eph-dead/pids/boot"
 mkdir -p "$STORE/upper/orphan1"
 mkdir -p "$SUBHURD_BASE/.slots/42"
 printf 'name eph-dead\nslot 40\nip 10.0.2.50\nmux eth0m/40\nport 2240\nmode ephemeral\ncreated 1\n' > "$SUBHURD_BASE/eph-dead/config"
-out=$(bash "$ROOT/subhurd-gc" --dry-run)
+out=$(bash "$ROOT/tools/subhurd-gc" --dry-run)
 case "$out" in *eph-dead*) echo "ok: gc dry-run reports eph";; *) echo "FAIL: gc dry-run: $out"; FAILURES=$((FAILURES+1));; esac
 [ -d "$SUBHURD_BASE/eph-dead" ] && echo "ok: gc dry-run keeps" || { echo "FAIL: gc dry-run deleted"; FAILURES=$((FAILURES+1)); }
-bash "$ROOT/subhurd-gc" >/dev/null
+bash "$ROOT/tools/subhurd-gc" >/dev/null
 [ ! -e "$SUBHURD_BASE/eph-dead" ] && [ ! -e "$STORE/upper/orphan1" ] && [ ! -d "$SUBHURD_BASE/.slots/42" ] \
   && echo "ok: gc removes eph/orphan-upper/slot" || { echo "FAIL: gc sweep"; FAILURES=$((FAILURES+1)); }
 # persistent demo (dead boot, no stopped marker after config edits?) must survive gc
@@ -222,61 +223,61 @@ bash "$ROOT/subhurd-gc" >/dev/null
 # pfinet device /dev/eth0m/0); prep addresses vdev 0 only and
 # verifies by reading back (never an eth0:0 alias on the live
 # parent pfinet, which wedges).
-grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/subhurd-add" \
+grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/tools/subhurd-add" \
   && echo "ok: nested IP derives fabric from depth" || { echo "FAIL: nested fabric derivation missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'IP=10\.0\.\$FABRIC3\.\$((SLOT + 10))' "$ROOT/subhurd-add" \
+grep -q 'IP=10\.0\.\$FABRIC3\.\$((SLOT + 10))' "$ROOT/tools/subhurd-add" \
   && echo "ok: nested IP on parent fabric in add" || { echo "FAIL: nested IP derivation missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'IP is not on this child' "$ROOT/subhurd-add" \
+grep -q 'IP is not on this child' "$ROOT/tools/subhurd-add" \
   && echo "ok: --ip validated against fabric" || { echo "FAIL: --ip fabric validation missing"; FAILURES=$((FAILURES+1)); }
 # Top-level (depth 0) fabric is 10.0.2 via FABRIC3=2+0 above.
-grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/subhurd-add" \
-  && grep -q 'IP=10\.0\.\$FABRIC3' "$ROOT/subhurd-add" \
+grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/tools/subhurd-add" \
+  && grep -q 'IP=10\.0\.\$FABRIC3' "$ROOT/tools/subhurd-add" \
   && echo "ok: top-level IP derivation kept (depth 0 fabric)" || { echo "FAIL: top-level IP derivation missing"; FAILURES=$((FAILURES+1)); }
-! grep -q 'ifconfig eth0:0' "$ROOT/subhurd-add" "$ROOT/subhurd-boot" \
+! grep -q 'ifconfig eth0:0' "$ROOT/tools/subhurd-add" "$ROOT/tools/subhurd-boot" \
   && echo "ok: no parent-pfinet aliasing (wedged parents observed)" || { echo "FAIL: parent aliasing reintroduced"; FAILURES=$((FAILURES+1)); }
-grep -q 'default_gateway' "$ROOT/subhurd-init.c" \
+grep -q 'default_gateway' "$ROOT/src/subhurd-init.c" \
   && echo "ok: gateway derived from /24 in init" || { echo "FAIL: gateway derivation missing"; FAILURES=$((FAILURES+1)); }
-grep -q -- '--interface=/dev/eth0m/0' "$ROOT/hooks/runsystem.sh" \
+grep -q -- '--interface=/dev/eth0m/0' "$ROOT/lib/runsystem.sh" \
   && echo "ok: dual-interface pfinet in hook" || { echo "FAIL: dual pfinet missing from hook"; FAILURES=$((FAILURES+1)); }
-grep -q 'eth-multiplexer --interface=/dev/eth0' "$ROOT/hooks/runsystem.sh" \
+grep -q 'eth-multiplexer --interface=/dev/eth0' "$ROOT/lib/runsystem.sh" \
   && echo "ok: parent mux in hook" || { echo "FAIL: parent mux missing from hook"; FAILURES=$((FAILURES+1)); }
-grep -q 'dev/eth0m/\$SLOT' "$ROOT/subhurd-boot" \
+grep -q 'dev/eth0m/\$SLOT' "$ROOT/tools/subhurd-boot" \
   && echo "ok: nested -f binds parent vdev" || { echo "FAIL: nested -f binding missing"; FAILURES=$((FAILURES+1)); }
 # Depth-2 + top-level reachability: depth cap 4 (not stopped at 1),
 # per-child relay splices chained through ancestors, uniform splice
 # already-running fast path for nested records.
-grep -q 'PDEPTH0 + 1.*-le 4' "$ROOT/subhurd-add" \
+grep -q 'PDEPTH0 + 1.*-le 4' "$ROOT/tools/subhurd-add" \
   && echo "ok: depth cap 4 in add" || { echo "FAIL: depth cap missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'RPORT=\$((3200 + SLOT))' "$ROOT/subhurd-add" \
+grep -q 'RPORT=\$((3200 + SLOT))' "$ROOT/tools/subhurd-add" \
   && echo "ok: per-child relay port in add" || { echo "FAIL: relay port missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'RELAY_OK' "$ROOT/subhurd-add" \
+grep -q 'RELAY_OK' "$ROOT/tools/subhurd-add" \
   && echo "ok: relay install+verify in add" || { echo "FAIL: relay install missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'tcpsplice -l 0\.0\.0\.0:\$PORT' "$ROOT/subhurd-add" \
+grep -q 'tcpsplice -l 0\.0\.0\.0:\$PORT' "$ROOT/tools/subhurd-add" \
   && echo "ok: nested top-level splice present" || { echo "FAIL: nested splice missing"; FAILURES=$((FAILURES+1)); }
-grep -q '3200 + SLOT' "$ROOT/subhurd-teardown" \
+grep -q '3200 + SLOT' "$ROOT/tools/subhurd-teardown" \
   && echo "ok: relay reap by argv in teardown" || { echo "FAIL: relay reap missing"; FAILURES=$((FAILURES+1)); }
 # Splice-loss race (rapid slot reuse): tcpsplice retries its bind,
 # teardown waits for reaped splices to die, claim-slot does not
 # reclaim from a live-splice owner.
-grep -q 'usleep (250000)' "$ROOT/tcpsplice.c" \
+grep -q 'usleep (250000)' "$ROOT/src/tcpsplice.c" \
   && echo "ok: tcpsplice bind retry" || { echo "FAIL: tcpsplice bind retry missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'SO_REUSEADDR' "$ROOT/tcpsplice.c" \
+grep -q 'SO_REUSEADDR' "$ROOT/src/tcpsplice.c" \
   && echo "ok: tcpsplice SO_REUSEADDR" || { echo "FAIL: SO_REUSEADDR missing"; FAILURES=$((FAILURES+1)); }
-grep -q '_any' "$ROOT/subhurd-teardown" \
+grep -q '_any' "$ROOT/tools/subhurd-teardown" \
   && echo "ok: teardown waits for splice reap" || { echo "FAIL: teardown splice wait missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'pids/splice' "$ROOT/subhurd-claim-slot" \
+grep -q 'pids/splice' "$ROOT/tools/subhurd-claim-slot" \
   && echo "ok: claim-slot splice guard" || { echo "FAIL: claim-slot splice guard missing"; FAILURES=$((FAILURES+1)); }
-grep -q '/dev/tcp/127\.0\.0\.1/\$PORT' "$ROOT/subhurd-status" \
+grep -q '/dev/tcp/127\.0\.0\.1/\$PORT' "$ROOT/tools/subhurd-status" \
   && echo "ok: status probes splice port" || { echo "FAIL: status splice probe missing"; FAILURES=$((FAILURES+1)); }
 # First-boot readiness: add must wait for a real SSH banner, not a
 # bare connect (a connect succeeds against the splice long before
 # the child's sshd listens, so add returned "ready" and the first
 # login timed out during banner exchange).
-[ "$(grep -c 'read -r -t 2 line' "$ROOT/subhurd-add")" -ge 2 ] \
+[ "$(grep -c 'read -r -t 2 line' "$ROOT/tools/subhurd-add")" -ge 2 ] \
   && echo "ok: add polls for banner, not bare connect" || { echo "FAIL: add banner poll missing"; FAILURES=$((FAILURES+1)); }
-grep -q -- '--lowerdir=' "$ROOT/subhurd-boot" \
+grep -q -- '--lowerdir=' "$ROOT/tools/subhurd-boot" \
   && echo "ok: boot passes --lowerdir" || { echo "FAIL: boot lowerdir missing"; FAILURES=$((FAILURES+1)); }
-grep -q 'span_start' "$ROOT/subhurd-init.c" \
+grep -q 'span_start' "$ROOT/src/subhurd-init.c" \
   && echo "ok: hook span replacement in init" || { echo "FAIL: hook span replacement missing"; FAILURES=$((FAILURES+1)); }
 
 # --- nesting lifecycle guards (behavioral, temp BASE) -------------------
@@ -287,24 +288,24 @@ mkdir -p "$SUBHURD_BASE/nestedkid/pids" "$STORE/upper/nestedkid"
 printf 'name nestedkid\nslot 11\nip 10.0.3.21\nmux parent-eth0m/11\nport 2211\nmode persistent\ncreated 1\nparent demo\ndepth 1\ngateway 10.0.3.2\n' \
   > "$SUBHURD_BASE/nestedkid/config"
 echo 999999 > "$SUBHURD_BASE/nestedkid/pids/boot"
-expect_rc 1 "del refuses parent" bash "$ROOT/subhurd-del" demo
-expect_rc 1 "rename refuses parent" bash "$ROOT/subhurd-rename" demo renamed0
+expect_rc 1 "del refuses parent" bash "$ROOT/tools/subhurd-del" demo
+expect_rc 1 "rename refuses parent" bash "$ROOT/tools/subhurd-rename" demo renamed0
 # stop refuses only while the child is live
 echo $$ > "$SUBHURD_BASE/nestedkid/pids/boot"
-expect_rc 1 "stop refuses parent of live child" bash "$ROOT/subhurd-stop" demo
+expect_rc 1 "stop refuses parent of live child" bash "$ROOT/tools/subhurd-stop" demo
 echo 999999 > "$SUBHURD_BASE/nestedkid/pids/boot"
-bash "$ROOT/subhurd-stop" demo >/dev/null \
+bash "$ROOT/tools/subhurd-stop" demo >/dev/null \
   && echo "ok: stop allows parent of dead child" || { echo "FAIL: stop dead-child parent"; FAILURES=$((FAILURES+1)); }
 # config: slot/ip refused on the nested child; port allowed
-expect_rc 1 "config refuses nested slot" bash "$ROOT/subhurd-config" nestedkid slot=12
-expect_rc 1 "config refuses nested ip" bash "$ROOT/subhurd-config" nestedkid ip=10.0.3.22
-bash "$ROOT/subhurd-config" nestedkid port=2212 >/dev/null \
+expect_rc 1 "config refuses nested slot" bash "$ROOT/tools/subhurd-config" nestedkid slot=12
+expect_rc 1 "config refuses nested ip" bash "$ROOT/tools/subhurd-config" nestedkid ip=10.0.3.22
+bash "$ROOT/tools/subhurd-config" nestedkid port=2212 >/dev/null \
   && grep -q '^port 2212' "$SUBHURD_BASE/nestedkid/config" \
   && echo "ok: config allows nested port edit" || { echo "FAIL: nested port edit"; FAILURES=$((FAILURES+1)); }
 # status/list show the parent relationship
-out=$(bash "$ROOT/subhurd-status" nestedkid)
+out=$(bash "$ROOT/tools/subhurd-status" nestedkid)
 case "$out" in *"parent demo depth 1"*) echo "ok: status shows parent/depth";; *) echo "FAIL: status parent: $out"; FAILURES=$((FAILURES+1));; esac
-out=$(bash "$ROOT/subhurd-list")
+out=$(bash "$ROOT/tools/subhurd-list")
 case "$out" in *PARENT*nestedkid*demo*) echo "ok: list shows parent column";; *) echo "FAIL: list parent: $out"; FAILURES=$((FAILURES+1));; esac
 
 # --- depth-2 fixture: grandkid (depth 2) under nestedkid ---------------
@@ -312,13 +313,13 @@ mkdir -p "$SUBHURD_BASE/grandkid/pids" "$STORE/upper/grandkid"
 printf 'name grandkid\nslot 12\nip 10.0.4.22\nmux parent-eth0m/12\nport 2212\nmode persistent\ncreated 1\nparent nestedkid\ndepth 2\ngateway 10.0.4.2\n' \
   > "$SUBHURD_BASE/grandkid/config"
 echo 999999 > "$SUBHURD_BASE/grandkid/pids/boot"
-expect_rc 1 "del refuses depth-1 parent of depth-2" bash "$ROOT/subhurd-del" nestedkid
-expect_rc 1 "rename refuses depth-1 parent" bash "$ROOT/subhurd-rename" nestedkid renamedk
+expect_rc 1 "del refuses depth-1 parent of depth-2" bash "$ROOT/tools/subhurd-del" nestedkid
+expect_rc 1 "rename refuses depth-1 parent" bash "$ROOT/tools/subhurd-rename" nestedkid renamedk
 echo $$ > "$SUBHURD_BASE/grandkid/pids/boot"
-expect_rc 1 "stop refuses depth-1 parent of live grandchild" bash "$ROOT/subhurd-stop" nestedkid
-out=$(bash "$ROOT/subhurd-status" grandkid)
+expect_rc 1 "stop refuses depth-1 parent of live grandchild" bash "$ROOT/tools/subhurd-stop" nestedkid
+out=$(bash "$ROOT/tools/subhurd-status" grandkid)
 case "$out" in *"parent nestedkid depth 2"*) echo "ok: status shows depth-2 parent";; *) echo "FAIL: status depth2: $out"; FAILURES=$((FAILURES+1));; esac
-out=$(bash "$ROOT/subhurd-list")
+out=$(bash "$ROOT/tools/subhurd-list")
 case "$out" in *grandkid*nestedkid*) echo "ok: list shows depth-2 parent";; *) echo "FAIL: list depth2: $out"; FAILURES=$((FAILURES+1));; esac
 
 # --- depth cap + eph-parent ban (behavioral, temp BASE) -------------------
@@ -331,12 +332,12 @@ printf 'name deep3\nslot 13\nip 10.0.5.23\nport 2213\nmode persistent\ncreated 1
 printf 'name deep4\nslot 14\nip 10.0.6.24\nport 2214\nmode persistent\ncreated 1\nparent deep3\ndepth 4\ngateway 10.0.6.2\n' \
   > "$SUBHURD_BASE/deep4/config"
 # depth 5 under depth-4 parent: refused by the cap (before boot).
-expect_rc 1 "add refuses depth 5" bash "$ROOT/subhurd-add" toodeep --parent deep4
+expect_rc 1 "add refuses depth 5" bash "$ROOT/tools/subhurd-add" toodeep --parent deep4
 # eph parent: refused before config/boot checks.
 mkdir -p "$SUBHURD_BASE/eph-par"
 printf 'name eph-par\nslot 15\nip 10.0.2.25\nport 2215\nmode ephemeral\ncreated 1\n' \
   > "$SUBHURD_BASE/eph-par/config"
-out=$(bash "$ROOT/subhurd-add" ephkid --parent eph-par 2>&1); rc=$?
+out=$(bash "$ROOT/tools/subhurd-add" ephkid --parent eph-par 2>&1); rc=$?
 if [ $rc -eq 1 ] && case "$out" in *persistent*) true;; *) false;; esac; then
   echo "ok: add refuses eph parent"
 else
@@ -346,7 +347,7 @@ fi
 # prep, on a host fixture with no parent ssh -- any failure past the
 # cap check proves the cap let it through; assert it is NOT the cap
 # message).
-out=$(bash "$ROOT/subhurd-add" deepkid --parent grandkid 2>&1); rc=$?
+out=$(bash "$ROOT/tools/subhurd-add" deepkid --parent grandkid 2>&1); rc=$?
 case "$out" in
   *"exceeds the supported nesting depth"*) echo "FAIL: depth-3 child wrongly cap-refused: $out"; FAILURES=$((FAILURES+1)) ;;
   *) echo "ok: depth-3 child passes cap (fails later on fixture: rc=$rc)" ;;
@@ -374,7 +375,7 @@ exec /bin/rm "$@"
 STUB
 chmod +x "$T/rmstub/rm"
 export T_RM_COUNT="$T/rm.count"; rm -f "$T_RM_COUNT"
-PATH="$T/rmstub:$PATH" bash "$ROOT/subhurd-gc" >/dev/null 2>&1
+PATH="$T/rmstub:$PATH" bash "$ROOT/tools/subhurd-gc" >/dev/null 2>&1
 [ ! -e "$STORE/upper/resid1" ] \
   && echo "ok: gc retries residue removal" || { echo "FAIL: gc residue retry"; FAILURES=$((FAILURES+1)); }
 [ "$(cat "$T_RM_COUNT" 2>/dev/null)" -ge 2 ] \
@@ -385,7 +386,7 @@ mkdir -p "$STORE/upper/resid2/has space"
 echo x > "$STORE/upper/resid2/has space/f"
 rm -f "$T_RM_COUNT"
 sed -i 's/resid1/resid2/' "$T/rmstub/rm"
-PATH="$T/rmstub:$PATH" bash "$ROOT/subhurd-gc" >/dev/null 2>&1
+PATH="$T/rmstub:$PATH" bash "$ROOT/tools/subhurd-gc" >/dev/null 2>&1
 [ ! -e "$STORE/upper/resid2" ] \
   && echo "ok: gc sweep survives whitespace names" || { echo "FAIL: gc whitespace sweep"; FAILURES=$((FAILURES+1)); }
 
@@ -393,13 +394,13 @@ PATH="$T/rmstub:$PATH" bash "$ROOT/subhurd-gc" >/dev/null 2>&1
 mkdir -p "$T/mnt/demo/var/log"
 printf 'boot line\n' > "$SUBHURD_BASE/demo/console.log"
 printf 'hook line\n' > "$T/mnt/demo/var/log/nullhook.log"
-out=$(bash "$ROOT/subhurd-logs" demo)
+out=$(bash "$ROOT/tools/subhurd-logs" demo)
 case "$out" in *"boot line"*hook\ line*) echo "ok: logs collects console+hook";; *) echo "FAIL: logs: $out"; FAILURES=$((FAILURES+1));; esac
-out=$(bash "$ROOT/subhurd-logs" demo --child-only)
+out=$(bash "$ROOT/tools/subhurd-logs" demo --child-only)
 case "$out" in *"hook line"*boot\ line*) echo "FAIL: logs child-only leaked top";; *hook\ line*) echo "ok: logs --child-only";; *) echo "FAIL: logs child-only: $out"; FAILURES=$((FAILURES+1));; esac
-out=$(bash "$ROOT/subhurd-console" demo --no-follow -n 5)
+out=$(bash "$ROOT/tools/subhurd-console" demo --no-follow -n 5)
 case "$out" in *"boot line"*) echo "ok: console attaches log";; *) echo "FAIL: console: $out"; FAILURES=$((FAILURES+1));; esac
-expect_rc 1 "console missing subhurd" bash "$ROOT/subhurd-console" nosuch
+expect_rc 1 "console missing subhurd" bash "$ROOT/tools/subhurd-console" nosuch
 
 # --- diff/export/apply -----------------------------------------------------
 # Fixture: demo's upper carries a file, a same-layer marker pair
@@ -447,7 +448,7 @@ mkdir -p "$SUBHURD_STUB_WH/demo/etc"; : > "$SUBHURD_STUB_WH/demo/etc/gonefile"
 export PATH="$T/stubbin:$PATH"
 echo 999999 > "$SUBHURD_BASE/demo/pids/boot"
 EXP=$T/demo-export.tar
-if bash "$ROOT/subhurd-export" demo "$EXP" >/dev/null 2>&1; then
+if bash "$ROOT/tools/subhurd-export" demo "$EXP" >/dev/null 2>&1; then
   echo "ok: export succeeds"
 else
   echo "FAIL: export rc"; FAILURES=$((FAILURES+1))
@@ -466,7 +467,7 @@ fi
 
 # Apply to a fresh stopped target (fork2, cloned from the snapshot
 # earlier: its upper is replaced entry-wise by the replay).
-bash "$ROOT/subhurd-apply" fork2 "$EXP" >/dev/null 2>&1; rc=$?
+bash "$ROOT/tools/subhurd-apply" fork2 "$EXP" >/dev/null 2>&1; rc=$?
 if [ $rc -eq 0 ]; then echo "ok: apply succeeds"; else echo "FAIL: apply rc=$rc"; FAILURES=$((FAILURES+1)); fi
 grep -q deep-data "$STORE/upper/fork2/var/log/deep.log" 2>/dev/null && echo "ok: applied deep file" || { echo "FAIL: applied deep file missing"; FAILURES=$((FAILURES+1)); }
 [ -f "$STORE/upper/fork2/opaquedir/.wh..wh..opq" ] && echo "ok: opaque marker seeded" || { echo "FAIL: opaque marker missing"; FAILURES=$((FAILURES+1)); }
@@ -477,13 +478,13 @@ grep -q deep-data "$STORE/upper/fork2/var/log/deep.log" 2>/dev/null && echo "ok:
 [ -L "$STORE/upper/fork2/etc/linkname" ] && echo "ok: symlink replayed" || { echo "FAIL: symlink not replayed"; FAILURES=$((FAILURES+1)); }
 
 # diff tree apply (DIR form, no tar).
-bash "$ROOT/subhurd-diff" demo "$T/difftree" >/dev/null 2>&1
+bash "$ROOT/tools/subhurd-diff" demo "$T/difftree" >/dev/null 2>&1
 if [ -f "$T/difftree/.deleted" ] && grep -qx 'etc/victim' "$T/difftree/.deleted"; then
   echo "ok: diff lists same-layer victim"
 else
   echo "FAIL: diff .deleted victim"; FAILURES=$((FAILURES+1))
 fi
-bash "$ROOT/subhurd-apply" fork2 "$T/difftree" >/dev/null 2>&1; rc=$?
+bash "$ROOT/tools/subhurd-apply" fork2 "$T/difftree" >/dev/null 2>&1; rc=$?
 if [ $rc -eq 0 ] && grep -q deep-data "$STORE/upper/fork2/var/log/deep.log" 2>/dev/null; then
   echo "ok: apply from diff tree"
 else
@@ -493,7 +494,7 @@ fi
 # Running target refused.
 mkdir -p "$SUBHURD_BASE/fork2/pids"
 echo $$ > "$SUBHURD_BASE/fork2/pids/boot"
-expect_rc 1 "apply refuses running" bash "$ROOT/subhurd-apply" fork2 "$EXP"
+expect_rc 1 "apply refuses running" bash "$ROOT/tools/subhurd-apply" fork2 "$EXP"
 echo 999999 > "$SUBHURD_BASE/fork2/pids/boot"
 
 # Crafted archives refused before writing: absolute path, .. path,
@@ -521,12 +522,12 @@ info.size = len(data)
 with tarfile.open(path, "a") as tf:
     tf.addfile(info, io.BytesIO(data))
 PYEOF
-expect_rc 1 "apply refuses crafted tar" bash "$ROOT/subhurd-apply" fork2 "$T/evil.tar"
+expect_rc 1 "apply refuses crafted tar" bash "$ROOT/tools/subhurd-apply" fork2 "$T/evil.tar"
 [ ! -e "$STORE/upper/fork2/etc/pwned" ] && [ ! -e "$T/escape" ] \
   && echo "ok: crafted tar wrote nothing" || { echo "FAIL: crafted tar escaped"; FAILURES=$((FAILURES+1)); }
 # Bad .deleted line refused.
 mkdir -p "$T/baddeleted" && printf '../escape\n' > "$T/baddeleted/.deleted"
-expect_rc 1 "apply refuses bad .deleted" bash "$ROOT/subhurd-apply" fork2 "$T/baddeleted"
+expect_rc 1 "apply refuses bad .deleted" bash "$ROOT/tools/subhurd-apply" fork2 "$T/baddeleted"
 
 if [ $FAILURES -ne 0 ]; then
   echo "FAIL ($FAILURES failures)"

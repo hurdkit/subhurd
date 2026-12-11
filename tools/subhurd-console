@@ -17,7 +17,10 @@
 # session.  This tool exists for the debugging case: watch a boot
 # that never reaches sshd, without an SSH login to fail first.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -47,9 +50,7 @@ done
 case "$LINES" in
   ''|*[!0-9]*) echo "subhurd-console: bad -n value: $LINES" >&2; exit 2 ;;
 esac
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-console: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-console: bad NAME: $NAME" >&2; exit 2; }
 DIR=$BASE/$NAME
 LOG=$DIR/console.log
 

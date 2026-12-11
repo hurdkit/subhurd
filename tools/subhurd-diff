@@ -14,8 +14,10 @@
 #
 # No upper (never booted, or already deleted): nothing to diff.
 set -e
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -33,9 +35,7 @@ case "${1:-}" in
 esac
 NAME=${1:-}
 [ -n "$NAME" ] || { usage >&2; exit 2; }
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-diff: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-diff: bad NAME: $NAME" >&2; exit 2; }
 OUT=${2:-$BASE/$NAME/modified}
 UPPER=$STORE/upper/$NAME
 

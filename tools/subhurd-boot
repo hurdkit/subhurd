@@ -30,6 +30,10 @@
 # subhurd-add always runs in the top level, which is the only
 # supported caller.
 set -e
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
     cat <<'EOF'
@@ -73,8 +77,6 @@ for _opt in "$@"; do
     esac
 done
 unset _opt
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
 BOOTSTRAP=${SUBHURD_BOOTSTRAP:-$BASE/bootstrap.img}
 OVERLAY=${SUBHURD_OVERLAYFS:-/hurd/overlayfs}
 
@@ -82,9 +84,7 @@ OVERLAY=${SUBHURD_OVERLAYFS:-/hurd/overlayfs}
     usage >&2; exit 2; }
 # NAME/IP/SLOT are sed-substituted into the pid-1 argv token: refuse
 # anything that could split the token or corrupt the sed program.
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-boot: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-boot: bad NAME: $NAME" >&2; exit 2; }
 case "$SLOT" in
   ''|*[!0-9]*) echo "subhurd-boot: bad SLOT: $SLOT" >&2; exit 2 ;;
 esac
@@ -94,10 +94,7 @@ esac
 case "$GATEWAY" in
   ''|*[!0-9.]*) [ -n "$GATEWAY" ] && { echo "subhurd-boot: bad GATEWAY: $GATEWAY" >&2; exit 2; } ;;
 esac
-case "$PARENT" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-)
-    [ -n "$PARENT" ] && { echo "subhurd-boot: bad --parent: $PARENT" >&2; exit 2; } ;;
-esac
+[ -n "$PARENT" ] && { subhurd_valid_name "$PARENT" || { echo "subhurd-boot: bad --parent: $PARENT" >&2; exit 2; }; }
 case "$PARENT_IP" in
   ''|*[!0-9.]*) [ -n "$PARENT_IP" ] && { echo "subhurd-boot: bad --parent-ip: $PARENT_IP" >&2; exit 2; } ;;
 esac

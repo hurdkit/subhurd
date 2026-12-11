@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 #define main subhurd_init_main
-#include "../subhurd-init.c"
+#include "../src/subhurd-init.c"
 #undef main
 
 static int failures;

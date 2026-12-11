@@ -15,8 +15,10 @@
 #
 # The size column is the overlay upper size: du of
 # $SUBHURD_UPPER_STORE/upper/<NAME> (0 when the upper is absent).
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 case "${1:-}" in
   -h|--help)

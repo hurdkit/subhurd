@@ -27,8 +27,10 @@
 # (/overlayfs --lowerdir=/ --upperdir-under=upper/$NAME
 # --workdir-under=work/$NAME), so it cannot hit another subhurd.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-MNT_ROOT=${SUBHURD_OVERLAY_MNT:-$BASE/mnt}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -51,9 +53,7 @@ case "${2:-}" in
   *) usage >&2; exit 2 ;;
 esac
 [ -n "$NAME" ] || { usage >&2; exit 2; }
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-teardown: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-teardown: bad NAME: $NAME" >&2; exit 2; }
 DIR=$BASE/$NAME
 MOUNT=$MNT_ROOT/$NAME
 

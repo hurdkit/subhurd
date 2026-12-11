@@ -13,8 +13,10 @@
 # default IP/port, mode persistent, created now): cloning never
 # shares SRC's slot/IP/port.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 SNAPROOT=${SUBHURD_SNAPSHOT_DIR:-$BASE/.snapshots}
 
 usage () {
@@ -26,13 +28,6 @@ The clone is stopped: start it with `subhurd-start NEWNAME`.
 EOF
 }
 
-valid_name () {
-  case "$1" in
-    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
@@ -40,7 +35,7 @@ SRC=${1:-}
 NEW=${2:-}
 [ -n "$SRC" ] && [ -n "$NEW" ] || { usage >&2; exit 2; }
 [ $# -eq 2 ] || { usage >&2; exit 2; }
-valid_name "$NEW" || { echo "subhurd-clone: bad NEWNAME: $NEW" >&2; exit 2; }
+subhurd_valid_name "$NEW" || { echo "subhurd-clone: bad NEWNAME: $NEW" >&2; exit 2; }
 case "$NEW" in
   eph-*) echo "subhurd-clone: NEWNAME must not be ephemeral (eph-*)" >&2; exit 2 ;;
 esac
@@ -51,7 +46,7 @@ STAMP=
 case "$SRC" in
   *:*) SRCNAME=${SRC%%:*}; STAMP=${SRC#*:} ;;
 esac
-valid_name "$SRCNAME" || { echo "subhurd-clone: bad SRC: $SRC" >&2; exit 2; }
+subhurd_valid_name "$SRCNAME" || { echo "subhurd-clone: bad SRC: $SRC" >&2; exit 2; }
 case "$STAMP" in
   ''|*[!a-zA-Z0-9_-]*) [ -n "$STAMP" ] && { echo "subhurd-clone: bad snapshot stamp: $STAMP" >&2; exit 2; } ;;
 esac

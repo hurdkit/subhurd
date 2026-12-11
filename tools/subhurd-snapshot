@@ -13,8 +13,10 @@
 # <epoch>-<LABEL>; without, just <epoch>.  The snapshot records
 # SOURCE and CREATED in a meta file; --list shows NAME's snapshots.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 SNAPROOT=${SUBHURD_SNAPSHOT_DIR:-$BASE/.snapshots}
 
 usage () {
@@ -26,17 +28,10 @@ LABEL (optional) makes the stamp <epoch>-<LABEL>.
 EOF
 }
 
-valid_name () {
-  case "$1" in
-    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
 if [ "${1:-}" = --list ]; then
   NAME=${2:-}
   [ -n "$NAME" ] || { usage >&2; exit 2; }
-  valid_name "$NAME" || { echo "subhurd-snapshot: bad NAME: $NAME" >&2; exit 2; }
+  subhurd_valid_name "$NAME" || { echo "subhurd-snapshot: bad NAME: $NAME" >&2; exit 2; }
   if [ ! -d "$SNAPROOT/$NAME" ]; then
     echo "subhurd-snapshot: no snapshots for $NAME"
     exit 0
@@ -58,7 +53,7 @@ NAME=${1:-}
 LABEL=${2:-}
 [ -n "$NAME" ] || { usage >&2; exit 2; }
 [ $# -le 2 ] || { usage >&2; exit 2; }
-valid_name "$NAME" || { echo "subhurd-snapshot: bad NAME: $NAME" >&2; exit 2; }
+subhurd_valid_name "$NAME" || { echo "subhurd-snapshot: bad NAME: $NAME" >&2; exit 2; }
 case "$LABEL" in
   ''|*[!a-zA-Z0-9_-]*) [ -n "$LABEL" ] && { echo "subhurd-snapshot: bad LABEL: $LABEL" >&2; exit 2; } ;;
 esac

@@ -7,7 +7,10 @@
 # tools.  Running NAME is reported, not rebooted; unknown NAME is
 # an explicit subhurd-add (same as `subhurd-add NAME`).
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -23,9 +26,7 @@ case "${1:-}" in
 esac
 [ -n "$NAME" ] || { usage >&2; exit 2; }
 [ $# -eq 1 ] || { usage >&2; exit 2; }
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-start: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-start: bad NAME: $NAME" >&2; exit 2; }
 case "$NAME" in
   eph-*) echo "subhurd-start: $NAME is ephemeral (gate-owned); it has no persistent lifecycle" >&2; exit 1 ;;
 esac

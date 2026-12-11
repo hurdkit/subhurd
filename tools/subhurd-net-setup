@@ -15,7 +15,10 @@
 # between virtual interfaces).  ~/src/hurdkit-4 images ship it
 # in-image; older images need it deployed first.
 set -e
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
     cat <<'EOF'

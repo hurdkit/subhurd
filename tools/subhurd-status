@@ -17,8 +17,10 @@
 # children die still reads as degraded.  Exit status is 0 only
 # when running; operators and scripts can gate on it.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -34,9 +36,7 @@ case "${1:-}" in
 esac
 [ -n "$NAME" ] || { usage >&2; exit 2; }
 [ $# -eq 1 ] || { usage >&2; exit 2; }
-case "$NAME" in
-  ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) echo "subhurd-status: bad NAME: $NAME" >&2; exit 2 ;;
-esac
+subhurd_valid_name "$NAME" || { echo "subhurd-status: bad NAME: $NAME" >&2; exit 2; }
 DIR=$BASE/$NAME
 
 [ -d "$DIR" ] || { echo "subhurd-status: no such subhurd $NAME" >&2; exit 1; }
@@ -58,7 +58,7 @@ if [ "$DEPTH" -ge 1 ] || { [ -n "$PARENT_REC" ] && [ "$PARENT_REC" != top ]; }; 
   IS_NESTED=1
 fi
 
-pid_live () { # pidfile: echo live/dead/none
+pid_state () { # pidfile: echo live/dead/none
   if [ -f "$1" ]; then
     p=$(cat "$1" 2>/dev/null)
     case "$p" in
@@ -69,9 +69,9 @@ pid_live () { # pidfile: echo live/dead/none
     echo none
   fi
 }
-BOOT_STATE=$(pid_live "$DIR/pids/boot")
-SPLICE_STATE=$(pid_live "$DIR/pids/splice")
-OVERLAY_STATE=$(pid_live "$DIR/pids/overlay")
+BOOT_STATE=$(pid_state "$DIR/pids/boot")
+SPLICE_STATE=$(pid_state "$DIR/pids/splice")
+OVERLAY_STATE=$(pid_state "$DIR/pids/overlay")
 
 # sshd banner probe (bounded): only meaningful when boot is live.
 # Every subhurd answers over its recorded splice port (nested

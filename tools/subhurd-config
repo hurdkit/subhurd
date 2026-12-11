@@ -11,7 +11,10 @@
 # allocation rule only when slot is also being set (custom --ip at
 # add time is preserved otherwise: only the named keys change).
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -23,19 +26,12 @@ layer-timeout is the per-RPC layer bound in seconds (0 = none).
 EOF
 }
 
-valid_name () {
-  case "$1" in
-    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
 NAME=${1:-}
 [ -n "$NAME" ] || { usage >&2; exit 2; }
-valid_name "$NAME" || { echo "subhurd-config: bad NAME: $NAME" >&2; exit 2; }
+subhurd_valid_name "$NAME" || { echo "subhurd-config: bad NAME: $NAME" >&2; exit 2; }
 case "$NAME" in
   eph-*) echo "subhurd-config: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
 esac

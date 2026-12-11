@@ -118,9 +118,9 @@ def main():
     # Static subhurd-init (the bootstrap root has no shared libraries).
     init_static = os.path.join(tmpdir, "subhurd-init.static")
     run([cc, "-O2", "-g", "-Wall", "-Wextra", "-D_GNU_SOURCE", "-D_FILE_OFFSET_BITS=64",
-         "-I", os.path.join(subhurd, "build", "gen"),
+         "-I", os.path.join(subhurd, "gen"),
          "-static", "-o", init_static,
-         os.path.join(subhurd, "subhurd-init.c"),
+         os.path.join(subhurd, "src", "subhurd-init.c"),
          "-Wl,--start-group", "-lhurduser", "-lmachuser", "-lpthread", "-Wl,--end-group"])
 
     rootdir = os.path.join(tmpdir, "root")

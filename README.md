@@ -250,27 +250,34 @@ flowchart TB
 
 ## Repository layout
 
-- `subhurd-overlay-mount.c` - top-level overlayfs launcher: seals the
+- `src/subhurd-overlay-mount.c` - top-level overlayfs launcher: seals the
   upper store, creates `upper/<name>`/`work/<name>`, seeds whiteouts,
   starts `/hurd/overlayfs` on the mount point.
 - `mkbootstrap.py` - builds the bootstrap ext2 image plus the patched
   `ext2fs.static`/`startup` artifacts (via `make bootstrap`).
-- `subhurd-init.c` - PID 1 wrapper for subhurds. On the first boot of
+- `src/subhurd-init.c` - PID 1 wrapper for subhurds. On the first boot of
   an upper it applies identity/mask setup through the sealed overlay,
   then execs `/hurd/startup`; later boots of the same upper reuse its
   state.
-- `subhurd-gate.c` - ephemeral SSH gatekeeper that serves each incoming SSH
+- `src/subhurd-gate.c` - ephemeral SSH gatekeeper that serves each incoming SSH
   connection with a fresh subhurd (default listen address `127.0.0.1:2222`).
-- `tcpsplice.c` - TCP splice helper for persistent forwarding (listen mode) and
+- `src/tcpsplice.c` - TCP splice helper for persistent forwarding (listen mode) and
   gatekeeper connections (stdio mode).
-- `subhurd-add`, `subhurd-del`, `subhurd-list`, `subhurd-boot`,
-  `subhurd-diff`, `subhurd-net-setup`, `subhurd-teardown`,
-  `subhurd-stop`, `subhurd-start`, `subhurd-restart`, `subhurd-status`,
-  `subhurd-logs`, `subhurd-console`, `subhurd-snapshot`, `subhurd-clone`,
-  `subhurd-rename`, `subhurd-config`, `subhurd-gc` - management and
-  runtime scripts (all accept `--help`).
-- `subhurd.boot` - boot script used by `boot` (runs `ext2fs` with
-  `/hurd/subhurd-init` as the boot init program).
+- `tools/subhurd-add`, `tools/subhurd-del`, `tools/subhurd-list`,
+  `tools/subhurd-boot`, `tools/subhurd-diff`, `tools/subhurd-export`,
+  `tools/subhurd-apply`, `tools/subhurd-net-setup`, `tools/subhurd-teardown`,
+  `tools/subhurd-stop`, `tools/subhurd-start`, `tools/subhurd-restart`,
+  `tools/subhurd-status`, `tools/subhurd-logs`, `tools/subhurd-console`,
+  `tools/subhurd-snapshot`, `tools/subhurd-clone`, `tools/subhurd-rename`,
+  `tools/subhurd-config`, `tools/subhurd-gc`, `tools/subhurd-claim-slot` -
+  management and runtime scripts (all accept `--help`).
+- `lib/subhurd-lib.sh` - shared helpers sourced by every `tools/`
+  script (storage roots, NAME validation, config readers, pid
+  liveness); deployed to `bin/` alongside the tools.
+- `lib/subhurd.boot` - boot script used by `boot` (runs `ext2fs` with
+  `/hurd/subhurd-init` as the boot init program). `lib/runsystem.sh`
+  is the runsystem hook embedded into `subhurd-init` at build time.
+- `gen/` - generated headers (`run_hook.h`); gitignored build output.
 - `tests/` - `smoke.py` (full-stack overlay gate on a throwaway VM)
   and `test-init.c` (host-side check for `subhurd-init` behavior).
 - `patches/` - 0001 boot `--file-root` + libdiskfs

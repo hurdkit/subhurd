@@ -32,8 +32,10 @@
 # archive cannot escape the upper.  A directory named .wh.* is
 # ordinary (the overlay treats it so) and replays as a directory.
 set -u
-BASE=${SUBHURD_BASE:-/var/lib/subhurds}
-STORE=${SUBHURD_UPPER_STORE:-$BASE/upper-store}
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
 
 usage () {
   cat <<'EOF'
@@ -45,13 +47,6 @@ symlink escapes are refused before anything is written.
 EOF
 }
 
-valid_name () {
-  case "$1" in
-    ''|*/*|*..*|*[!a-z0-9_-]*|-*|*-) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
@@ -59,7 +54,7 @@ NAME=${1:-}
 SRC=${2:-}
 [ -n "$NAME" ] && [ -n "$SRC" ] || { usage >&2; exit 2; }
 [ $# -eq 2 ] || { usage >&2; exit 2; }
-valid_name "$NAME" || { echo "subhurd-apply: bad NAME: $NAME" >&2; exit 2; }
+subhurd_valid_name "$NAME" || { echo "subhurd-apply: bad NAME: $NAME" >&2; exit 2; }
 case "$NAME" in
   eph-*) echo "subhurd-apply: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
 esac
