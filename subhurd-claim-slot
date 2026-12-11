@@ -52,6 +52,14 @@ for i in $(seq 1 "$MAXSLOTS"); do
     if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot" 2>/dev/null)" 2>/dev/null; then
       break
     fi
+    # A live splice alone does not pin the slot for LIST purposes,
+    # but reclaiming while the owner's splice still listens would
+    # let the new owner's splice collide on the same port (bind
+    # race; observed live when a concurrent delete was mid-
+    # teardown: boot already dead, splice reaped but not exited).
+    if [ -f "$d/pids/splice" ] && kill -0 "$(cat "$d/pids/splice" 2>/dev/null)" 2>/dev/null; then
+      break
+    fi
     # A deliberately stopped owner keeps its reservation.
     [ -f "$d/stopped" ] && break
     # A subhurd that is some child's recorded parent keeps its slot:

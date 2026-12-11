@@ -95,9 +95,15 @@ listen_on (const char *addr_port)
     }
     for (r = res; r; r = r->ai_next)
     {
+      int one = 1;
       fd = socket (r->ai_family, r->ai_socktype, r->ai_protocol);
       if (fd < 0)
 	continue;
+      /* SO_REUSEADDR: a predecessor splice's accepted sockets may
+	 sit in TIME_WAIT on this port after a rapid delete/add slot
+	 reuse; without it the bind fails even though no listener
+	 remains.  It does not allow stealing a live listener. */
+      setsockopt (fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
       if (bind (fd, r->ai_addr, r->ai_addrlen) == 0
 	  && listen (fd, 16) == 0)
 	break;
@@ -210,7 +216,22 @@ main (int argc, char **argv)
 
   if (listen_mode)
     {
-      lfd = listen_on (argv[2]);
+      /* Bind retry: on rapid slot reuse the predecessor splice may
+	 still be exiting (teardown TERMs it without waiting), so the
+	 first bind can lose the race and the process would exit at
+	 once, leaving a dead pidfile and a port nobody serves while
+	 the dying predecessor still answers the caller's probe.
+	 A few seconds of retries rides out the predecessor's exit;
+	 a genuinely busy port still fails loudly after the window. */
+      int tries;
+      lfd = -1;
+      for (tries = 0; tries < 20; tries++)
+	{
+	  lfd = listen_on (argv[2]);
+	  if (lfd >= 0)
+	    break;
+	  usleep (250000);
+	}
       if (lfd < 0)
 	{
 	  fprintf (stderr, "tcpsplice: listen on %s failed\n", argv[2]);

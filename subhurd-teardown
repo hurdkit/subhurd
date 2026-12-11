@@ -109,6 +109,43 @@ if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
         [ -n "$RPORT" ] && kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
     esac
   done
+  # Bounded wait for reaped splices to actually die before
+  # returning: add starts the replacement splice immediately
+  # after teardown (restart path), and a still-exiting
+  # predecessor makes the new bind lose the race while the dying
+  # predecessor still answers add's banner poll (observed live:
+  # splice pidfile names a dead pid, sshd up, port refused).
+  # Re-scan by the same argv match for up to ~5s, then KILL any
+  # survivor.  tcpsplice now also retries its bind, so this wait
+  # is belt-and-braces, not the only line of defense.
+  for _try in 1 2 3 4 5 6 7 8 9 10; do
+    _any=
+    for p in /proc/[0-9]*; do
+      cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
+      [ -n "$cmd" ] || continue
+      case "$cmd" in
+        *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
+          _any=1 ;;
+        "/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT "*)
+          [ -n "$RPORT" ] && _any=1 ;;
+      esac
+    done
+    [ -z "$_any" ] && break
+    sleep 0.5
+  done
+  if [ -n "${_any:-}" ]; then
+    for p in /proc/[0-9]*; do
+      cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
+      [ -n "$cmd" ] || continue
+      case "$cmd" in
+        *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
+          kill -KILL "${p#/proc/}" 2>/dev/null || true ;;
+        "/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT "*)
+          [ -n "$RPORT" ] && kill -KILL "${p#/proc/}" 2>/dev/null || true ;;
+      esac
+    done
+  fi
+  unset _try _any
 fi
 
 # Splice and boot first: the child tasks hold the overlay root, so

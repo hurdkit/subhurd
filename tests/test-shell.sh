@@ -236,6 +236,17 @@ grep -q 'tcpsplice -l 0\.0\.0\.0:\$PORT' "$ROOT/subhurd-add" \
   && echo "ok: nested top-level splice present" || { echo "FAIL: nested splice missing"; FAILURES=$((FAILURES+1)); }
 grep -q '3200 + SLOT' "$ROOT/subhurd-teardown" \
   && echo "ok: relay reap by argv in teardown" || { echo "FAIL: relay reap missing"; FAILURES=$((FAILURES+1)); }
+# Splice-loss race (rapid slot reuse): tcpsplice retries its bind,
+# teardown waits for reaped splices to die, claim-slot does not
+# reclaim from a live-splice owner.
+grep -q 'usleep (250000)' "$ROOT/tcpsplice.c" \
+  && echo "ok: tcpsplice bind retry" || { echo "FAIL: tcpsplice bind retry missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'SO_REUSEADDR' "$ROOT/tcpsplice.c" \
+  && echo "ok: tcpsplice SO_REUSEADDR" || { echo "FAIL: SO_REUSEADDR missing"; FAILURES=$((FAILURES+1)); }
+grep -q '_any' "$ROOT/subhurd-teardown" \
+  && echo "ok: teardown waits for splice reap" || { echo "FAIL: teardown splice wait missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'pids/splice' "$ROOT/subhurd-claim-slot" \
+  && echo "ok: claim-slot splice guard" || { echo "FAIL: claim-slot splice guard missing"; FAILURES=$((FAILURES+1)); }
 grep -q '/dev/tcp/127\.0\.0\.1/\$PORT' "$ROOT/subhurd-status" \
   && echo "ok: status probes splice port" || { echo "FAIL: status splice probe missing"; FAILURES=$((FAILURES+1)); }
 # First-boot readiness: add must wait for a real SSH banner, not a
