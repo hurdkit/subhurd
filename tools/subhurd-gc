@@ -39,6 +39,17 @@ for a in "$@"; do
   esac
 done
 
+# Refuse inside a subhurd: here $BASE/$STORE are the merged TOP
+# paths, so every sweep below would act on the top registry
+# (teardown/rm through the parent overlay) -- the opposite of
+# confinement.  Private-registry garbage is reclaimed by
+# subhurd-del residue handling inside the parent; a future
+# gc-local can switch registries explicitly.
+if [ -n "$(subhurd_marker_parent)" ]; then
+  echo "subhurd-gc: refusing to run inside a subhurd (sweeps would hit the top registry through the merged view); run subhurd-gc at the top level" >&2
+  exit 1
+fi
+
 # Remove PATHS, goaway-ing any live translator nodes first.  An
 # upper left by a wedged/died boot can hold an active translator
 # (e.g. upper/<name>/proc) whose node refuses unlink with

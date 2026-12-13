@@ -30,7 +30,18 @@ subhurd_valid_name "$NAME" || { echo "subhurd-start: bad NAME: $NAME" >&2; exit 
 case "$NAME" in
   eph-*) echo "subhurd-start: $NAME is ephemeral (gate-owned); it has no persistent lifecycle" >&2; exit 1 ;;
 esac
+# Resolve NAME in the caller's registry (local-first inside a
+# parent; top-level local=1 refused -- see subhurd-del).  The
+# stopped-marker bookkeeping below must land on the SAME record
+# subhurd-add will restart, or list/status misreport the state.
 DIR=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+if [ -n "$LDIR" ]; then
+  DIR=$LDIR
+elif [ -f "$DIR/config" ] && subhurd_is_local "$DIR"; then
+  echo "subhurd-start: $NAME is parent-local; manage it inside its parent" >&2
+  exit 1
+fi
 
 [ -d "$DIR" ] || { echo "subhurd-start: no such subhurd $NAME" >&2; exit 1; }
 [ -f "$DIR/config" ] || { echo "subhurd-start: $NAME has no config (incomplete create?); run subhurd-del $NAME to clean up" >&2; exit 1; }

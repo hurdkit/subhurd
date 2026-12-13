@@ -190,12 +190,19 @@ seed_whiteout (file_t upper, const char *relpath)
       char *next = strtok_r (NULL, "/", &save);
       if (!next)
 	{
-	  /* Final component: whiteout file. */
+	  /* Final component: whiteout file.  FORCE skips the
+	     short-circuited-translator dispatch: without it, an
+	     overlayfs parent routes chrdev 0:0 through
+	     netfs_attempt_mkdev, which refuses the whiteout
+	     device number with EPERM (by design, like Linux
+	     mknod).  The forced passive record is the same
+	     record overlayfs itself installs for whiteouts. */
 	  file_t f;
 	  err = mkfile_under (dir, comp, &f);
 	  if (!err)
 	    {
-	      err = file_set_translator (f, FS_TRANS_SET, 0, 0,
+	      err = file_set_translator (f, FS_TRANS_SET | FS_TRANS_FORCE,
+					 0, 0,
 					 (char *) whiteout_record,
 					 sizeof whiteout_record,
 					 MACH_PORT_NULL,

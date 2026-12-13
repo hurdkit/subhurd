@@ -17,6 +17,13 @@ _lib="$(dirname "$0")/subhurd-lib.sh"
 [ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
 . "$_lib"
 unset _lib
+# Deployed tools directory in the CALLER's namespace.  Captured
+# before the parent-local registry switch below reassigns $BASE:
+# inside a parent, $BASE/bin still resolves (merged view) to the
+# deployed tools, while records/store/mnt move to the private
+# registry.  Every tool invocation in this script goes through
+# TOOLBIN for exactly that reason.
+TOOLBIN=$BASE/bin
 
 NAME=
 IP=
@@ -36,7 +43,12 @@ NAME reports its port, a stopped NAME is started in place).
   --mask-file FILE   extra first-boot masks (see README Masking)
   --parent PARENT    nest NAME over running PARENT's overlay root
                      (own upper/slot/IP; depth to 4; reachable from
-                     the top level via its splice port)
+                     the top level via its splice port).  Run from
+                     INSIDE PARENT (or omitted there: the parent
+                     defaults from /etc/subhurd-id), NAME is a
+                     parent-local private child instead: own local
+                     registry/subnet, reachable only from inside
+                     PARENT, managed there with the same commands
   --quota KIB        upper byte quota in KiB (0 = unlimited;
                      enforced by overlayfs as EDQUOT)
   --layer-timeout SEC  per-RPC layer bound in seconds (0 = none;
@@ -90,6 +102,38 @@ case "$MASK_FILE" in
 esac
 subhurd_valid_name "$NAME" || { echo "subhurd-add: bad NAME: $NAME" >&2; exit 2; }
 [ -n "$PARENT" ] && { subhurd_valid_name "$PARENT" || { echo "subhurd-add: bad --parent: $PARENT" >&2; exit 2; }; }
+# Capture the caller-visible base BEFORE any registry switch
+# reassigns $BASE (parent-local mode): the parent's own config
+# and depth live under the pre-switch base in this namespace.
+PRE_SWITCH_BASE=$BASE
+# Parent-local mode (Option B): running INSIDE a subhurd (marker
+# present) makes the marker's subhurd the parent.  Omitted
+# --parent defaults from the marker; an explicit --parent
+# disagreeing with the marker is an error (nesting under a
+# different subhurd than the one you are inside is exactly the
+# unsupported case).  The marker SELECTS; it never authorizes --
+# every check below (eph ban, depth cap, config presence) still
+# runs against the recorded config.  LOCAL=1 switches the
+# registry roots to the parent's private registry (lib helpers);
+# TOOLBIN above keeps tool lookup on the merged deployed copies.
+MARKER_PARENT=$(subhurd_marker_parent)
+LOCAL=
+LOCAL_ROOT=
+LOCAL_PARENT=
+if [ -n "$MARKER_PARENT" ]; then
+  if [ -n "$PARENT" ] && [ "$PARENT" != "$MARKER_PARENT" ]; then
+    echo "subhurd-add: --parent $PARENT disagrees with this subhurd ($MARKER_PARENT, per /etc/subhurd-id); run inside $PARENT or omit --parent" >&2
+    exit 2
+  fi
+  PARENT=$MARKER_PARENT
+  LOCAL=1
+  LOCAL_PARENT=$MARKER_PARENT
+  LOCAL_ROOT=$(subhurd_local_root "$MARKER_PARENT") || exit 2
+  BASE=$LOCAL_ROOT
+  STORE=$LOCAL_ROOT/upper-store
+  MNT_ROOT=$LOCAL_ROOT/mnt
+  DIR=$BASE/$NAME
+fi
 if [ -n "$PARENT" ]; then
   # Ephemeral parents are refused: gate-owned sessions are swept
   # on gate restart/idle timeout, so a child nested under one
@@ -98,9 +142,21 @@ if [ -n "$PARENT" ]; then
   case "$PARENT" in
     eph-*) echo "subhurd-add: --parent must be persistent (not eph-*: gate sessions are swept, nest under a persistent subhurd)" >&2; exit 1 ;;
   esac
-  [ -f "$BASE/$PARENT/config" ] || { echo "subhurd-add: --parent $PARENT has no config" >&2; exit 1; }
+  # Parent config source: full-B (top-level add) reads the
+  # top-level record; parent-local reads the record visible in
+  # THIS namespace ($BASE before the switch -- captured in
+  # PRE_SWITCH_BASE so the check below still works after the
+  # switch reassigned $BASE to the private registry, whose
+  # $BASE/<parent> would be the private root itself).
+  if [ -n "$LOCAL" ]; then
+    PARENT_CFG_BASE=$PRE_SWITCH_BASE
+    [ -f "$PARENT_CFG_BASE/$PARENT/config" ] || { echo "subhurd-add: parent $PARENT (this subhurd) has no config visible here" >&2; exit 1; }
+  else
+    PARENT_CFG_BASE=$BASE
+    [ -f "$BASE/$PARENT/config" ] || { echo "subhurd-add: --parent $PARENT has no config" >&2; exit 1; }
+  fi
   [ "$PARENT" != "$NAME" ] || { echo "subhurd-add: --parent must differ from NAME" >&2; exit 2; }
-  PDEPTH0=$(awk '/^depth /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+  PDEPTH0=$(awk '/^depth /{print $2}' "$PARENT_CFG_BASE/$PARENT/config" 2>/dev/null)
   case "$PDEPTH0" in ''|*[!0-9]*) PDEPTH0=0 ;; esac
   # Depth cap: each level adds an overlayfs nesting hop and a
   # splice hop (see the reachability note below).  Depths 1 and 2
@@ -115,11 +171,33 @@ if [ -n "$PARENT" ]; then
   # sshd.  The parent must have a recorded splice port (every
   # subhurd does once it is added; a parent recorded before chained
   # splices existed needs no special record here, its port is all
-  # the chain needs).
-  [ "$(awk '/^port /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)" ] || { echo "subhurd-add: --parent $PARENT has no port recorded (reachability chain needs it)" >&2; exit 1; }
+  # the chain needs).  Parent-local children have NO splice chain
+  # (unreachable from the top by design), so the port requirement
+  # does not apply to them -- their parent slot (for the private
+  # subnet) is required instead, recorded below at prep time.
+  if [ -z "$LOCAL" ]; then
+    [ "$(awk '/^port /{print $2}' "$PARENT_CFG_BASE/$PARENT/config" 2>/dev/null)" ] || { echo "subhurd-add: --parent $PARENT has no port recorded (reachability chain needs it)" >&2; exit 1; }
+  else
+    [ "$(awk '/^slot /{print $2}' "$PARENT_CFG_BASE/$PARENT/config" 2>/dev/null)" ] || { echo "subhurd-add: parent $PARENT has no slot recorded (private subnet needs it)" >&2; exit 1; }
+  fi
 fi
 
 DIR=$BASE/$NAME
+
+# Restart of a private (local) record from the TOP level is
+# refused: its boot citizens live in the parent namespace (top
+# kill -0 lies for them, teardown cannot see them), and its
+# upper/store are parent-confined copy-ups.  Manage it inside
+# the parent.  (Inside-parent restarts reach here with the
+# registry already switched, so $DIR is the local record and
+# LOCAL=1; this check only fires for the top-level view of a
+# local record -- a forged/misplaced copy, since real local
+# records live under $BASE/local/<parent>/ -- where refusal is
+# still the correct answer.)
+if [ -z "$LOCAL" ] && [ -f "$DIR/config" ] && subhurd_is_local "$DIR"; then
+  echo "subhurd-add: $NAME is parent-local (recorded under its parent's local registry); manage it inside its parent" >&2
+  exit 1
+fi
 
 if [ -d "$DIR" ]; then
   if [ ! -f "$DIR/config" ]; then
@@ -129,10 +207,43 @@ if [ -d "$DIR" ]; then
     echo "subhurd-add: $NAME exists but has no config (incomplete create?); clean up with 'subhurd-del $NAME' first" >&2
     exit 1
   fi
-  if [ -f "$DIR/pids/boot" ] && kill -0 "$(cat "$DIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
-    echo "$NAME already running: ssh -p $(awk '/^port /{print $2}' "$DIR/config") localhost"
-    exit 0
+  # "Running" means the recorded boot pid answers kill -0 AND
+  # either its procfs stat row exists or (lag window: just-started
+  # boot whose procfs entry has not materialized yet) the splice
+  # pid is also live.  Scope note: the splice corroboration is
+  # nested inside boot-liveness, so a dead boot pid with a live
+  # splice still restarts (correct: splice alone is not a running
+  # subhurd).  kill -0 alone lies for dead namespace citizens
+  # (still answers while /proc has no entry), which wedged restart
+  # forever behind a stale pidfile; the stat row requirement plus
+  # the splice corroboration closes that wedge and narrows the
+  # concurrent-add double-boot window to the pre-pidfile instant
+  # (create-vs-create is still serialized by mkdir $DIR below).
+  # || true: a missing pidfile (never booted) must not abort the
+  # restart under set -e -- the assignment's exit status is cat's.
+  _bootpid=$(cat "$DIR/pids/boot" 2>/dev/null || true)
+  case "$_bootpid" in ''|*[!0-9]*) _bootpid=0 ;; esac
+  _splicepid=$(cat "$DIR/pids/splice" 2>/dev/null || true)
+  case "$_splicepid" in ''|*[!0-9]*) _splicepid=0 ;; esac
+  if [ "$_bootpid" -gt 1 ] 2>/dev/null && kill -0 "$_bootpid" 2>/dev/null \
+     && { [ -f "/proc/$_bootpid/stat" ] \
+          || { [ "$_splicepid" -gt 1 ] 2>/dev/null \
+               && kill -0 "$_splicepid" 2>/dev/null; }; }; then
+    # Parent-local records have no splice corroboration, and a
+    # boot whose overlay died under it (stop/start race: boot
+    # still answers kill -0 while its mount is gone -- measured
+    # live) must restart, not report running.  The launcher
+    # reuse sentinel (live overlay resolves etc/hostname) is the
+    # mount-liveness test.
+    if [ -n "$LOCAL" ] \
+       && ! timeout 5 stat "$MNT_ROOT/$NAME/etc/hostname" >/dev/null 2>&1; then
+      echo "subhurd-add: $NAME boot pid alive but overlay mount dead; restarting" >&2
+    else
+      echo "$NAME already running: ssh -p $(awk '/^port /{print $2}' "$DIR/config") localhost"
+      exit 0
+    fi
   fi
+  unset _bootpid _splicepid
   # Restarting a deliberately stopped subhurd (or a stale one):
   # clear the stopped marker so list/status stop reporting
   # `stopped` once a boot is under way.  subhurd-start does the same
@@ -145,12 +256,17 @@ if [ -d "$DIR" ]; then
     [ "$PARENT" = top ] && PARENT=
   fi
   # Backfill depth for configs written before depth existed, derived
-  # from the recorded parent (0 for top-level).
+  # from the recorded parent (0 for top-level).  Parent config for
+  # depth derivation: pre-switch base in local mode (the parent's
+  # own record lives there in this namespace), $BASE otherwise.
   if ! grep -q '^depth ' "$DIR/config" 2>/dev/null; then
     if [ -n "$PARENT" ]; then
-      PDEPTH=$(awk '/^depth /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+      _pcfg_base=$BASE
+      [ -n "$LOCAL" ] && _pcfg_base=$PRE_SWITCH_BASE
+      PDEPTH=$(awk '/^depth /{print $2}' "$_pcfg_base/$PARENT/config" 2>/dev/null)
       case "$PDEPTH" in ''|*[!0-9]*) PDEPTH=0 ;; esac
       printf 'depth %s\n' "$((PDEPTH + 1))" >> "$DIR/config"
+      unset _pcfg_base
     else
       printf 'depth 0\n' >> "$DIR/config"
     fi
@@ -168,8 +284,11 @@ if [ -d "$DIR" ]; then
   # the first one's root -- the new child never comes up cleanly.
   # Shared stop order via subhurd-teardown --keep-upper (DIR,
   # config and the upper are preserved: restart of the same
-  # persistent identity, not a delete).
-  "$BASE/bin/subhurd-teardown" "$NAME" --keep-upper
+  # persistent identity, not a delete).  Tool lookup via TOOLBIN
+  # (merged deployed copy in local mode); teardown's own $BASE
+  # is the registry switched by the env below.
+  SUBHURD_BASE=$BASE SUBHURD_UPPER_STORE=$STORE SUBHURD_OVERLAY_MNT=$MNT_ROOT \
+    "$TOOLBIN/subhurd-teardown" "$NAME" --keep-upper
   # Slot hygiene: a guest reboot can leave .slots/<n> missing or
   # stale.  Re-claim the recorded slot (mkdir is idempotent here:
   # if another live subhurd owns it, fail loudly instead of
@@ -185,7 +304,11 @@ if [ -d "$DIR" ]; then
 else
   # Claim the lowest free slot via the shared helper (atomic mkdir;
   # skips slot 5; reclaims only crashed owners, never stopped ones).
-  SLOT=$("$BASE/bin/subhurd-claim-slot") || exit 1
+  # In local mode the helper's $BASE is the private registry
+  # (env switch), so claims/mkdir .slots are parent-confined and
+  # invisible at the top -- exactly the isolation Option B wants.
+  mkdir -p "$BASE" 2>/dev/null || true
+  SLOT=$(SUBHURD_BASE=$BASE "$TOOLBIN/subhurd-claim-slot") || exit 1
   # Nested children (full B) get their own subnet behind the
   # parent's mux.  The third octet encodes the CHILD's depth:
   # 10.0.(2+depth).(slot+10) with gateway .2 owned by the parent's
@@ -198,11 +321,23 @@ else
   # the DIR so --ip validation can use the fabric prefix.
   DEPTH=0
   if [ -n "$PARENT" ]; then
-    PDEPTH=$(awk '/^depth /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
+    _pcfg_base=$BASE
+    [ -n "$LOCAL" ] && _pcfg_base=$PRE_SWITCH_BASE
+    PDEPTH=$(awk '/^depth /{print $2}' "$_pcfg_base/$PARENT/config" 2>/dev/null)
     case "$PDEPTH" in ''|*[!0-9]*) PDEPTH=0 ;; esac
     DEPTH=$((PDEPTH + 1))
+    unset _pcfg_base
   fi
+  # Fabric third octet: full-B children encode DEPTH (10.0.(2+depth));
+  # parent-local children encode the PARENT's slot on the private
+  # range (10.0.(16+parent_slot)), disjoint from every depth fabric
+  # and unique per parent.  --ip validation uses the same octet.
   FABRIC3=$((2 + DEPTH))
+  if [ -n "$LOCAL" ]; then
+    PARENT_SLOT=$(awk '/^slot /{print $2}' "$PRE_SWITCH_BASE/$PARENT/config" 2>/dev/null)
+    case "$PARENT_SLOT" in ''|*[!0-9]*) echo "subhurd-add: parent $PARENT has no slot recorded (private subnet needs it)" >&2; exit 1 ;; esac
+    FABRIC3=$((SUBHURD_LOCAL_FABRIC_BASE + PARENT_SLOT))
+  fi
   if [ -n "$IP" ]; then
     # An explicit --ip must sit on this child's fabric, else it is
     # unreachable by construction (wrong mux / wrong gateway).
@@ -246,6 +381,12 @@ else
   fi
   printf 'name %s\nslot %s\nip %s\nmux %s\nport %s\nmode persistent\ncreated %s\nparent %s\ndepth %s\nquota %s\nlayer-timeout %s\n' \
     "$NAME" "$SLOT" "$IP" "$MUXFIELD" "$PORT" "$(date +%s)" "${PARENT:-top}" "${DEPTH:-0}" "${QUOTA:-0}" "${LTIMEOUT:-0}" > "$DIR/config"
+  # Parent-local marker: `local 1` distinguishes private records
+  # from every other record in every tool (top refusal, list
+  # hiding, status probe path, gc skip).  Written on fresh
+  # creates only; restarts of a local record keep it (the record
+  # never leaves the private registry).
+  [ -n "$LOCAL" ] && printf 'local 1\n' >> "$DIR/config"
   # Record the nested subnet gateway for teardown/prep symmetry:
   # the parent (.2 of its fabric /24) owns it on its mux; children
   # derive the same gateway by default in subhurd-init, so this is
@@ -283,8 +424,19 @@ fi
 # ancestor's own $BASE view, not this top-level $DIR), so teardown of
 # the child cannot reap them by pidfile; subhurd-teardown matches
 # them by exact argv when the child is torn down.
-if [ -z "$PARENT" ]; then
-  $BASE/bin/tcpsplice -l 0.0.0.0:$PORT $IP:22 &
+if [ -n "$LOCAL" ]; then
+  # Parent-local (Option B): NO splice at all.  The child is
+  # reachable only from inside the parent over its private
+  # fabric (two-hop from the host via the parent's splice);
+  # binding a top-level splice port here would be unreachable
+  # (loopback-to-self from inside, verified live) and would
+  # claim top-level port space for a top-invisible child.  The
+  # recorded PORT stays for config-shape uniformity (status/
+  # list print it); pids/splice stays absent, which every
+  # consumer already tolerates (liveness keys on boot).
+  :
+elif [ -z "$PARENT" ]; then
+  $TOOLBIN/tcpsplice -l 0.0.0.0:$PORT $IP:22 &
   echo $! > "$DIR/pids/splice"
 else
   # Chain target starts as the child's own address; each ancestor
@@ -307,9 +459,27 @@ fi
 # below installs the 10.0.3.2 address BEFORE boot; a parent
 # without the mux (pre-full-B upper) fails here.
 PARENT_IP=
-PARENT_KEY=${SUBHURD_PARENT_KEY:-$BASE/parent.key}
+PARENT_KEY=${SUBHURD_PARENT_KEY:-$PRE_SWITCH_BASE/parent.key}
 PARENT_PORT=
-if [ -n "$PARENT" ]; then
+if [ -n "$LOCAL" ]; then
+  # Parent-local prep: install the private gateway alias DIRECTLY
+  # (this namespace IS the parent; no ssh loopback-to-self, which
+  # is refused -- the parent's splice listener lives top-level).
+  # Same ifconfig-on-vdev shape and read-back verification as the
+  # full-B prep below; the alias on vdev 0 alongside the full-B
+  # gateway is pfinet-supported (multiple addresses/routes on one
+  # interface; the connected /24 needs no per-host route).
+  PARENT_SLOT=$(awk '/^slot /{print $2}' "$PRE_SWITCH_BASE/$PARENT/config" 2>/dev/null)
+  case "$PARENT_SLOT" in ''|*[!0-9]*) echo "subhurd-add: parent $PARENT has no slot recorded (private subnet needs it)" >&2; exit 1 ;; esac
+  FABRIC3=$((SUBHURD_LOCAL_FABRIC_BASE + PARENT_SLOT))
+  GWADDR="10.0.$FABRIC3.2"
+  PREP_OUT=$(timeout 8 ifconfig /dev/eth0m/0 $GWADDR netmask 255.255.255.0 2>/dev/null; timeout 8 ifconfig /dev/eth0m/0 2>/dev/null)
+  case "$PREP_OUT" in
+    *"inet address $GWADDR"*|*"inet addr:$GWADDR"*|*"$GWADDR"*) ;;
+    *) echo "subhurd-add: parent-local prep failed for $PARENT (mux missing? parent booted pre-full-B? recreate its upper)" >&2; exit 1 ;;
+  esac
+  unset PARENT_SLOT FABRIC3 GWADDR PREP_OUT
+elif [ -n "$PARENT" ]; then
   PARENT_IP=$(awk '/^ip /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
   PARENT_PORT=$(awk '/^port /{print $2}' "$BASE/$PARENT/config" 2>/dev/null)
   [ -n "$PARENT_IP" ] && [ -n "$PARENT_PORT" ] || {
@@ -375,7 +545,7 @@ if [ -n "$PARENT" ]; then
     _anc=$_anc_parent
   done
   # Top-level splice lands on the outermost relay (depth-1 ancestor).
-  $BASE/bin/tcpsplice -l 0.0.0.0:$PORT $_next_ip:$_next_port &
+  $TOOLBIN/tcpsplice -l 0.0.0.0:$PORT $_next_ip:$_next_port &
   echo $! > "$DIR/pids/splice"
   unset _anc _anc_ip _anc_port _anc_parent _next_ip _next_port
 fi
@@ -410,11 +580,22 @@ if [ -n "$LTIMEOUT" ]; then
   fi
 fi
 [ -n "$LTIMEOUT_REC" ] && [ "$LTIMEOUT_REC" != 0 ] && BOOTARGS="$BOOTARGS --layer-timeout=$LTIMEOUT_REC"
-if [ -n "$PARENT" ]; then
+if [ -n "$LOCAL" ]; then
+  # Parent-local boot: lower is THIS namespace's root (launcher
+  # CRDIR), records/store/mnt under the private registry.  No
+  # --parent/--parent-ip (full-B-only; boot refuses the mix).
+  # --deploy-base pins tool lookup to the caller's deployed
+  # copies (boot's own $BASE will be the private registry).
+  BOOTARGS="$BOOTARGS --local --local-root=$LOCAL_ROOT --deploy-base=$PRE_SWITCH_BASE"
+elif [ -n "$PARENT" ]; then
   BOOTARGS="$BOOTARGS --lowerdir=$MNT_ROOT/$PARENT --parent=$PARENT --parent-ip=$PARENT_IP"
 fi
-# shellcheck disable=SC2086 (BOOTARGS is a fixed token list)
-$BASE/bin/subhurd-boot "$NAME" "$SLOT" "$IP" $BOOTARGS &
+# shellcheck disable=SC2086 (BOOTARGS is a fixed token list;
+# SUBHURD_* env switch makes boot's registry the private one in
+# local mode -- boot also derives it from --local-root, the env
+# is belt-and-braces for the launcher subprocesses boot spawns)
+SUBHURD_BASE=$BASE SUBHURD_UPPER_STORE=$STORE SUBHURD_OVERLAY_MNT=$MNT_ROOT \
+  "$TOOLBIN/subhurd-boot" "$NAME" "$SLOT" "$IP" $BOOTARGS &
 echo $! > "$DIR/pids/boot"
 
 SSH_TIMEOUT=${SUBHURD_SSH_TIMEOUT:-120}
@@ -429,7 +610,21 @@ SSH_TIMEOUT=${SUBHURD_SSH_TIMEOUT:-120}
 # Reading the banner (like subhurd-status) waits out the window.
 # Nested children answer over their recorded splice port (the
 # chain installed above); the parent-ssh banner probe is the belt
-# (its fabric IP is otherwise unroutable here).
+# (its fabric IP is otherwise unroutable here).  Parent-local
+# children answer DIRECTLY on their private fabric IP from
+# inside the parent (no splice, no ssh hop -- the gateway alias
+# prep installed makes the /24 routable here).
+if [ -n "$LOCAL" ]; then
+  for i in $(seq 1 "$SSH_TIMEOUT"); do
+    if timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+      echo "$NAME (parent-local under $PARENT, depth $DEPTH; login from inside $PARENT: ssh root@$IP)"
+      exit 0
+    fi
+    sleep 2
+  done
+  echo "subhurd-add: $NAME sshd never answered on its private fabric $IP (under $PARENT); run subhurd-del $NAME" >&2
+  exit 1
+fi
 if [ -n "$PARENT" ]; then
   for i in $(seq 1 "$SSH_TIMEOUT"); do
     if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then

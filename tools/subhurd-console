@@ -51,7 +51,10 @@ case "$LINES" in
   ''|*[!0-9]*) echo "subhurd-console: bad -n value: $LINES" >&2; exit 2 ;;
 esac
 subhurd_valid_name "$NAME" || { echo "subhurd-console: bad NAME: $NAME" >&2; exit 2; }
+# Resolve local-first inside a parent (read-only tool).
 DIR=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+[ -n "$LDIR" ] && DIR=$LDIR
 LOG=$DIR/console.log
 
 [ -d "$DIR" ] || { echo "subhurd-console: no such subhurd $NAME" >&2; exit 1; }

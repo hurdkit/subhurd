@@ -128,6 +128,7 @@ when the session ends or times out. Omit `-a`/`-p` to use the default
 | `SUBHURD_MAXSLOTS` | `63` | `subhurd-claim-slot` (via `subhurd-add`/`subhurd-clone`), `subhurd-gate`, `subhurd-config` (slot-edit range; ceiling 245) |
 | `SUBHURD_SSH_TIMEOUT` | `120` | `subhurd-add` (seconds to wait for sshd) |
 | `SUBHURD_PARENT_KEY` | `$BASE/parent.key` | `subhurd-add`, `subhurd-status` (nested prep/probe ssh key) |
+| `SUBHURD_PROC_NS_SOCK` | `$BASE/<NAME>/pids/proc-ns.sock` (set by `subhurd-boot`) | `boot` (patch 0003 listener; unset = no socket) |
 | `SUBHURD_BOOT_TIMEOUT` | `60` | `subhurd-gate` (seconds to wait for sshd) |
 | `SUBHURD_PARKED_MEM_MB` | `256` | `subhurd-gate` (MiB budget per parked subhurd) |
 | `SUBHURD_BOOT` | `/var/lib/subhurds/bin/subhurd-boot` | `subhurd-gate -b` |
@@ -146,6 +147,12 @@ which override these variables for nonstandard installations.
   ext2fs is read-only; pid 1 (`subhurd-init`) seals the overlay port,
   applies masks into the upper only, and execs `/hurd/startup` through
   the overlay. Only the top-level ext2fs interprets the lower blocks.
+  Because the upper shadows the lower, a file placed in a stopped
+  subhurd's upper before first boot (e.g. a patched `/hurd/proc` at
+  `upper/<name>/hurd/proc`) is what the child boots with, while the
+  top-level system keeps its own copy — the way to test an essential
+  server change in one subhurd without rebooting the host. Persistent
+  uppers keep the shadow across reboots until `subhurd-del`.
 - **Persistent subhurds:** `subhurd-add` claims a slot, records configuration
   under `$SUBHURD_BASE/<name>/`, starts a host-local forwarder, boots the
   subhurd, and waits for sshd.
@@ -269,11 +276,15 @@ flowchart TB
   `struct gate_config`.
 - `src/tcpsplice.c` - TCP splice helper for persistent forwarding (listen mode) and
   gatekeeper connections (stdio mode).
+- `src/subhurd-proc-list.c` - libps helper driven by `subhurd-top`:
+  contexts libps on a foreign proc handle (task2proc relay, or the
+  patch-0003 namespace socket) and prints stock `ps -F hurd-long` rows.
 - `tools/subhurd-add`, `tools/subhurd-del`, `tools/subhurd-list`,
   `tools/subhurd-boot`, `tools/subhurd-diff`, `tools/subhurd-export`,
   `tools/subhurd-apply`, `tools/subhurd-net-setup`, `tools/subhurd-teardown`,
   `tools/subhurd-stop`, `tools/subhurd-start`, `tools/subhurd-restart`,
-  `tools/subhurd-status`, `tools/subhurd-logs`, `tools/subhurd-console`,
+  `tools/subhurd-status`, `tools/subhurd-top`, `tools/subhurd-logs`,
+  `tools/subhurd-console`,
   `tools/subhurd-snapshot`, `tools/subhurd-clone`, `tools/subhurd-rename`,
   `tools/subhurd-config`, `tools/subhurd-gc`, `tools/subhurd-claim-slot` -
   management and runtime scripts (all accept `--help`).
@@ -288,7 +299,8 @@ flowchart TB
   and `test-init.c` (host-side check for `subhurd-init` behavior).
 - `patches/` - 0001 boot `--file-root` + libdiskfs
   `--subhurd-root-port` forwarding, 0002 startup
-  overlay-auth registration (cross-auth relay). See `patches/README`.
+  overlay-auth registration (cross-auth relay), 0003 boot
+  namespace-port handoff for `subhurd-top`. See `patches/README`.
 
 ## Prerequisites
 
@@ -490,7 +502,26 @@ subhurd-del NAME
   pidfile guess: reports slot/IP/port, boot/splice/overlay liveness
   and whether sshd answers (banner probe), with state
   `running` / `degraded` (boot live, sshd silent) / `stale` /
-  `stopped`. Exits 0 only when running.
+  `stopped`. Exits 0 only when running. Also prints top-level
+  resource facts: `upper-kib`, `quota-kib`, `pids`, `age-s`, and a
+  one-read `hostload` context line.
+- **`subhurd-top NAME [-n N] [--interval S]`:** per-subhurd
+  task/CPU/RSS table (`ps -F hurd-long` shape) sampled from the top
+  level by `subhurd-proc-list`. Attempt order: namespace socket
+  (patch 0003:
+  `boot` hands a `COPY_SEND` of its `task_notification_port` over
+  `$BASE/<NAME>/pids/proc-ns.sock`, exported by `subhurd-boot` as
+  `SUBHURD_PROC_NS_SOCK`; works with the subhurd's sshd down) ->
+  proc task2proc relay (no-socket boots only; its apparent success
+  can be a top-census false positive -- stock `getallpids` ignores
+  its handle, so `(via top)` rows may be the *top-level* census
+  when boot happens to be top-known, hence ns first) -> one
+  bounded splice ssh inside. Headers say `(via top)`,
+  `(via ns)`, or `(via ssh-fallback)`. Subhurd tasks are citizens
+  of the subhurd proc server, so top-level `ps` alone never sees
+  them. The socket right is a full Process-RPC capability into the
+  inner proc server -- trusted by the same 0700 `pids/` permissions
+  as `$BASE/parent.key`; treat it that way. `eph-*` names refused.
 - **`subhurd-logs NAME` / `subhurd-console NAME`:** one accessor for
   the scattered logs. `subhurd-boot` now appends the boot console
   stream to `$BASE/<NAME>/console.log` (subhurd-init's diagnostics go
@@ -792,6 +823,9 @@ tcpsplice <target-ip:port>
   (patch 0001), bootstrap image (`mkbootstrap.py`), pid-1 seal handoff
 - Subhurd init wrapper, boot script, gatekeeper, TCP splice helper, and
   management scripts (add/del/list/diff over the upper store)
+- Per-subhurd resource sampling: `subhurd-status` resource fields,
+  `subhurd-top` + `subhurd-proc-list` (proc relay, patch-0003
+  namespace socket, splice-ssh fallback)
 - Installation layout and Debian packaging target
 
 ### Host-checked

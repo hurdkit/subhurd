@@ -3,9 +3,8 @@
 # and overlay mount, in the one load-bearing order every caller
 # needs:
 #
-#   splice pidfile TERM/KILL -> boot pidfile TERM/KILL -> sleep ->
-#   settrans -g MOUNT -> overlay pidfile TERM/KILL ->
-#   argv-matched overlay reap TERM, sleep, KILL
+#   splice/boot argv+pidfile TERM -> grace poll -> KILL survivors ->
+#   splice re-scan TERM/KILL -> overlay TERM/KILL -> goaway MOUNT
 #
 # subhurd-del (delete), subhurd-add's stale-reclaim branch (restart
 # in place) and subhurd-gate's ephemeral teardown all need exactly
@@ -14,6 +13,20 @@
 # can write 0 when it cannot read the pid) let teardown delete the
 # upper store from under a live overlay.  One implementation here
 # keeps the order and the belt-and-braces reap in a single place.
+#
+# Timing (measured live 2026-12-12, 6262 VM): a healthy TERM kills
+# boot+splice+overlay in ~0s each, and settrans -g is single-shot
+# (instant EBUSY while holders live, instant 0 once they are gone).
+# The old serial shape (per-pidfile 10s grace x3 + sleep 2 + sleep 1
+# + 30s goaway bound + up to 14 full /proc cmdline scans) stacked to
+# ~32-37s whenever a process needed SIGKILL or goaway queued behind
+# a draining RPC (libnetfs shutdown waits unboundedly for in-flight
+# RPCs after cancelling them).  This version TERMs everything in
+# parallel under ONE grace budget, scans /proc once with grep, and
+# bounds every individual wait (scan 10s, grace 5s, goaway 10s):
+# healthy del ~1-3s, TERM-wedged processes 11s measured (two 5s
+# graces + instant goaway refusals).  Callers must still bound
+# with >=45s (del adds rm -rf of upper).
 #
 # --keep-upper: restart semantics (subhurd-add stale reclaim).  The
 # per-subhurd directory, config and sealed-store upper/work are
@@ -57,112 +70,216 @@ subhurd_valid_name "$NAME" || { echo "subhurd-teardown: bad NAME: $NAME" >&2; ex
 DIR=$BASE/$NAME
 MOUNT=$MNT_ROOT/$NAME
 
-stop_pidfile () { # file: SIGTERM, SIGKILL after grace
+# Grace budgets (seconds, 0.5 steps).  One shared TERM grace for the
+# parallel kill below: healthy processes die in <1s (measured), so 5s
+# is generous; a wedged process costs 5s TOTAL, not 5s per pidfile.
+# Both graces run (splice/boot, then overlay), so a fully wedged
+# teardown costs 5+5s plus the bounded goaway -- the 11s measured.
+TERM_GRACE_STEPS=10
+GOAWAY_TIMEOUT=10
+
+# pidfile_pid FILE: print validated pid (>1) or nothing.
+pidfile_pid () {
   [ -f "$1" ] || return 0
   _pid=$(cat "$1" 2>/dev/null)
   case "$_pid" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$_pid" -gt 1 ] || return 0
-  kill -0 "$_pid" 2>/dev/null || return 0
-  kill -TERM "$_pid" 2>/dev/null || true
-  for _i in $(seq 1 20); do
-    kill -0 "$_pid" 2>/dev/null || return 0
-    sleep 0.5
-  done
-  kill -KILL "$_pid" 2>/dev/null || true
+  [ "$_pid" -gt 1 ] && echo "$_pid"
 }
 
-reap_overlay_by_argv () { # sig: TERM or KILL every live overlay for NAME
-  for p in /proc/[0-9]*; do
-    cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
-    [ -n "$cmd" ] || continue
-    case "$cmd" in
-      *"/overlayfs --lowerdir=/ --upperdir-under=upper/$NAME --workdir-under=work/$NAME"*)
-        kill -"$1" "${p#/proc/}" 2>/dev/null || true ;;
+# pid_alive PID: 0 iff PID exists.  kill -0 is the liveness test
+# teardown has always used for its own top-level citizens (boot,
+# splice and overlay are all top-level tasks parented to init,
+# which reaps instantly -- measured).  Namespace citizens are
+# never pidfile targets here.
+pid_alive () {
+  kill -0 "$1" 2>/dev/null
+}
+
+# scan_procs: print "pid cmdline" for every live process, one grep
+# pass over /proc (grep WITH filenames, then a sed pass rewrites
+# "/proc/PID/cmdline:" prefixes to "PID " -- suppressing filenames
+# instead would drop the pid and make matches unkillable).
+# Replaces the old per-scan shell loop (fork cat+tr per pid, ~1s
+# per pass at ~130 procs, repeated up to 14x): grep reads every
+# cmdline in-process in well under 1s.  timeout bounds a wedged
+# procfs relay read (cross-namespace cmdline relays have no RPC
+# timeout; one wedged read must not stall teardown -- partial
+# results still cover the rest).  NULs become spaces via tr on the
+# collected output (one fork).  Prints nothing on total failure;
+# every caller treats empty as "nothing matched" and proceeds
+# (argv reap is a backstop).
+scan_procs () {
+  timeout 10 grep -a '' /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' ' \
+    | sed 's|^/proc/\([0-9]*\)/cmdline:|\1 |'
+}
+
+# splice_targets PORT IP RPORT: print pids of this subhurd's
+# splices from a scan on stdin ("pid cmdline..." lines).  argv
+# match is exact: the top splice listens on PORT forwarding to
+# IP:22; relay splices for this child run inside ancestors on
+# RPORT (3200+slot).  The relay pattern anchors at argv0 -- the
+# pid field is stripped first, because scan lines START with the
+# pid (anchoring the full line at the argv0 path never matches:
+# measured live, the relay survived teardown while its scan line
+# was present).  Anchoring at argv0 (not an unanchored substring)
+# keeps the parent watcher's cmdline, which embeds this pattern
+# text, from matching.
+splice_targets () {
+  _port=$1; _ip=$2; _rport=$3
+  while IFS= read -r _line; do
+    _pid=${_line%% *}
+    # Validate the pid field before it can reach kill: scan lines
+    # are machine-generated here, but an empty-cmdline kernel task
+    # yields a line whose first field is still the pid (grep
+    # prefixes it), and any future scan change must not turn a
+    # malformed line into a kill target.  Defense in depth.
+    case "$_pid" in ''|*[!0-9]*) continue ;; esac
+    [ "$_pid" -gt 1 ] || continue
+    _cmd=${_line#* }
+    case "$_cmd" in
+      *"/tcpsplice -l 0.0.0.0:$_port $_ip:22 "*|*"/tcpsplice -l 127.0.0.1:$_port $_ip:22 "*)
+        echo "$_pid" ;;
+      "/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$_rport "*)
+        [ -n "$_rport" ] && echo "$_pid" ;;
     esac
   done
+  unset _port _ip _rport _line _pid _cmd
 }
 
-# Splice argv reap (belt for a stale splice pidfile: an earlier
-# add whose splice died and was restarted by hand still listens on
-# the recorded port).  Matched by exact argv so only this
-# subhurd's splice is hit; PORT/IP come from the config.
+# Collect targets.  Splices: pidfile plus argv scan (the pidfile
+# can be stale: an earlier add whose splice died and was restarted
+# by hand still listens on the recorded port).  Boots: pidfile
+# only (boot argv carries the per-boot temp script path, not a
+# stable NAME token -- the pidfile is authoritative).  Overlay:
+# pidfile (usually 0: the launcher cannot read the translator pid
+# back through fshelp, see subhurd-overlay-mount.c) plus argv scan.
 PORT=$(awk '/^port /{print $2}' "$DIR/config" 2>/dev/null)
 IP=$(awk '/^ip /{print $2}' "$DIR/config" 2>/dev/null)
 SLOT=$(awk '/^slot /{print $2}' "$DIR/config" 2>/dev/null)
 RPORT=
 case "$SLOT" in ''|*[!0-9]*) ;; *) RPORT=$((3200 + SLOT)) ;; esac
+
+SPLICE_PIDS=$(pidfile_pid "$DIR/pids/splice")
+BOOT_PID=$(pidfile_pid "$DIR/pids/boot")
+OVERLAY_PID=$(pidfile_pid "$DIR/pids/overlay")
+
+SCAN=$(scan_procs)
 if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
-  for p in /proc/[0-9]*; do
-    cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
-    [ -n "$cmd" ] || continue
-    case "$cmd" in
-      *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
-        kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
-      # Relay splices for this child's reachability chain run
-      # inside its ancestors (per-child port 3200+slot), so no
-      # pidfile here names them; reap by exact argv instead.  The
-      # chain target varies per depth, so match argv0 + listen
-      # port only (3200+slot is this child's own relay port).
-      # Anchored at argv0: an unanchored substring would match the
-      # parent watcher's cmdline (it embeds this pattern text).
-      "/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT "*)
-        [ -n "$RPORT" ] && kill -TERM "${p#/proc/}" 2>/dev/null || true ;;
-    esac
+  _found=$(printf '%s\n' "$SCAN" | splice_targets "$PORT" "$IP" "$RPORT")
+  for _p in $_found; do
+    case " $SPLICE_PIDS " in *" $_p "*) ;; *) SPLICE_PIDS="$SPLICE_PIDS $_p" ;; esac
   done
-  # Bounded wait for reaped splices to actually die before
-  # returning: add starts the replacement splice immediately
-  # after teardown (restart path), and a still-exiting
-  # predecessor makes the new bind lose the race while the dying
-  # predecessor still answers add's banner poll (observed live:
-  # splice pidfile names a dead pid, sshd up, port refused).
-  # Re-scan by the same argv match for up to ~5s, then KILL any
-  # survivor.  tcpsplice now also retries its bind, so this wait
-  # is belt-and-braces, not the only line of defense.
-  for _try in 1 2 3 4 5 6 7 8 9 10; do
-    _any=
-    for p in /proc/[0-9]*; do
-      cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
-      [ -n "$cmd" ] || continue
-      case "$cmd" in
-        *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
-          _any=1 ;;
-        "/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT "*)
-          [ -n "$RPORT" ] && _any=1 ;;
-      esac
-    done
-    [ -z "$_any" ] && break
-    sleep 0.5
+  unset _found
+fi
+# Same pid validation as splice_targets (the awk prints $1 of
+# matched lines; matched lines always carry a real pid prefix,
+# but the kill target list should not trust that invariant).
+OVERLAY_PIDS=$(printf '%s\n' "$SCAN" | awk -v n="$NAME" \
+  'index($0, "/overlayfs --lowerdir=/ --upperdir-under=upper/" n " --workdir-under=work/" n) && $1 ~ /^[0-9]+$/ && $1+0 > 1 {print $1}')
+unset SCAN
+# Trim leading space from the splice list (pidfile may be empty).
+SPLICE_PIDS=${SPLICE_PIDS# }
+
+# TERM splice+boot in parallel under one grace budget, then KILL
+# survivors.  Order vs the old script is unchanged in effect (both
+# dead before goaway) but the waits overlap instead of stacking.
+# Liveness is polled on the TARGET pids only (fast, no rescans).
+for _p in $SPLICE_PIDS $BOOT_PID; do
+  [ -n "$_p" ] && pid_alive "$_p" && kill -TERM "$_p" 2>/dev/null || true
+done
+for _i in $(seq 1 "$TERM_GRACE_STEPS"); do
+  _any=
+  for _p in $SPLICE_PIDS $BOOT_PID; do
+    [ -n "$_p" ] && pid_alive "$_p" && _any=1
   done
-  if [ -n "${_any:-}" ]; then
-    for p in /proc/[0-9]*; do
-      cmd=$({ cat "$p/cmdline" 2>/dev/null | tr '\0' ' '; } 2>/dev/null) || continue
-      [ -n "$cmd" ] || continue
-      case "$cmd" in
-        *"tcpsplice -l 0.0.0.0:$PORT $IP:22"*|*"tcpsplice -l 127.0.0.1:$PORT $IP:22"*)
-          kill -KILL "${p#/proc/}" 2>/dev/null || true ;;
-        "/var/lib/subhurds/bin/tcpsplice -l 0.0.0.0:$RPORT "*)
-          [ -n "$RPORT" ] && kill -KILL "${p#/proc/}" 2>/dev/null || true ;;
-      esac
+  [ -z "$_any" ] && break
+  sleep 0.5
+done
+for _p in $SPLICE_PIDS $BOOT_PID; do
+  [ -n "$_p" ] && pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true
+done
+unset _p _i _any
+
+# Restart-path splice coverage: add starts the replacement splice
+# immediately after teardown returns, and tcpsplice's bind retry
+# (20x250ms) rides out a dying predecessor -- but only if the
+# predecessor is actually dead by then.  The grace poll above
+# waits on the TARGET pids, which covers splices found by pidfile
+# or the first scan.  A splice started after our scan (concurrent
+# add racing this teardown) is in neither set; one bounded
+# re-scan (grep is sub-second) catches it and TERMs/KILLs it
+# before returning, closing most of the old 10s-rescan window at
+# ~1s cost.  The concurrent-add race itself is the caller's
+# (add re-checks liveness and reclaims slots under lock-free
+# assumptions documented there); this only guarantees no LIVE
+# splice for NAME's ports survives our return.
+if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
+  _rescan=$(scan_procs | splice_targets "$PORT" "$IP" "$RPORT")
+  for _p in $_rescan; do
+    case " $SPLICE_PIDS " in *" $_p "*) ;; *) pid_alive "$_p" && kill -TERM "$_p" 2>/dev/null || true ;; esac
+  done
+  _any=
+  for _p in $_rescan; do
+    case " $SPLICE_PIDS " in *" $_p "*) ;; *) pid_alive "$_p" && _any=1 ;; esac
+  done
+  if [ -n "$_any" ]; then
+    sleep 2
+    for _p in $_rescan; do
+      case " $SPLICE_PIDS " in *" $_p "*) ;; *) pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true ;; esac
     done
   fi
-  unset _try _any
+  unset _rescan _any
 fi
 
-# Splice and boot first: the child tasks hold the overlay root, so
-# fsys_goaway refuses EBUSY until they are gone.
-stop_pidfile "$DIR/pids/splice"
-stop_pidfile "$DIR/pids/boot"
-sleep 2
-if [ -d "$MOUNT" ]; then
-  timeout 30 settrans -g "$MOUNT" 2>/dev/null || true
-fi
-stop_pidfile "$DIR/pids/overlay"
-# Backstop: the pidfile can hold 0 and the goaway above refuses
-# EBUSY while a lingering child still holds the root, so the old
-# overlay can survive both.  Reap by exact argv match.
-reap_overlay_by_argv TERM
-sleep 1
-reap_overlay_by_argv KILL
+# Boot is dead (or wedged): its namespace socket file is stale and
+# must not survive to mislead subhurd-top's existence gate or a later
+# restart.  A still-live boot would recreate it only on next boot.
+rm -f "$DIR/pids/proc-ns.sock" 2>/dev/null || true
+
+# Goaway the mount.  settrans -g is single-shot: instant EBUSY
+# while the overlay (or a namespace holder) lives, instant success
+# once gone -- there is nothing to wait out here, the protocol
+# either refuses or proceeds.  The one unbounded wait inside is
+# libnetfs shutdown draining in-flight RPCs, which the timeout
+# bounds.  The goaway runs AFTER the overlay kill below (single
+# attempt): while the overlay lives its own ports count as
+# holders, so an earlier attempt can only EBUSY -- and if it
+# queues behind a draining RPC it burns the full bound saying
+# so (measured shape of the original 30s).  A post-kill EBUSY
+# (namespace holder survived the boot kill) is left for the
+# caller's residue handling / gc, never fatal here.
+goaway_mount () {
+  [ -d "$MOUNT" ] || return 0
+  timeout "$GOAWAY_TIMEOUT" settrans -g "$MOUNT" 2>/dev/null || true
+}
+
+# Overlay: TERM pidfile+argv survivors under the same one-grace
+# rule (healthy overlay dies instantly on TERM, measured), then
+# KILL.  The pidfile can hold 0 (launcher cannot read the pid), so
+# the argv set from the single scan above is the real target list;
+# a fresh scan catches an overlay started after our scan (concurrent
+# add racing this teardown) only via the pidfile term below -- the
+# caller owns that race (restart path re-checks liveness anyway).
+for _p in $OVERLAY_PID $OVERLAY_PIDS; do
+  [ -n "$_p" ] && pid_alive "$_p" && kill -TERM "$_p" 2>/dev/null || true
+done
+for _i in $(seq 1 "$TERM_GRACE_STEPS"); do
+  _any=
+  for _p in $OVERLAY_PID $OVERLAY_PIDS; do
+    [ -n "$_p" ] && pid_alive "$_p" && _any=1
+  done
+  [ -z "$_any" ] && break
+  sleep 0.5
+done
+for _p in $OVERLAY_PID $OVERLAY_PIDS; do
+  [ -n "$_p" ] && pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true
+done
+unset _p _i _any
+
+# Holders clear once the overlay dies (goaway-after-overlay-dead
+# measured rc 0 instant); give it its bounded chance, then stop --
+# rm residue is the caller's / gc's documented job.
+goaway_mount
 
 # --keep-upper is accepted for call-site readability (restart vs
 # delete intent); preservation itself is the caller's concern --

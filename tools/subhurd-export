@@ -53,6 +53,10 @@ UPPER=$STORE/upper/$NAME
 
 [ -d "$BASE/$NAME" ] || { echo "subhurd-export: no such subhurd $NAME" >&2; exit 1; }
 [ -d "$UPPER" ] || { echo "subhurd-export: $NAME has no upper yet (never booted)" >&2; exit 1; }
+_rdir=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+[ -n "$LDIR" ] && _rdir=$LDIR
+subhurd_refuse_local "subhurd-export" "$_rdir" || exit 1
 command -v python3 >/dev/null 2>&1 || {
   echo "subhurd-export: python3 is required but not found in PATH" >&2
   exit 1

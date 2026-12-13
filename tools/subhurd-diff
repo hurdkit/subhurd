@@ -38,6 +38,10 @@ NAME=${1:-}
 subhurd_valid_name "$NAME" || { echo "subhurd-diff: bad NAME: $NAME" >&2; exit 2; }
 OUT=${2:-$BASE/$NAME/modified}
 UPPER=$STORE/upper/$NAME
+_rdir=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+[ -n "$LDIR" ] && _rdir=$LDIR
+subhurd_refuse_local "subhurd-diff" "$_rdir" || exit 1
 
 if [ -d "$UPPER" ]; then
   # Overlay-backed: walk the upper.

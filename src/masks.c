@@ -403,6 +403,79 @@ default_gateway (const char *ip, char *buf, size_t len)
   snprintf (buf, len, "10.0.2.2");
 }
 
+/* Raise sshd's pre-auth connection slots for this subhurd.
+   Nested children wedge sshd-session children in the privsep
+   fork's auth rendezvous (through overlay relays, worst at
+   depth 2 from inside a parent); each wedged child holds a
+   MaxStartups slot, and the default 10:30:100 exhausts within
+   a few failed logins, after which new connections hang before
+   the banner (measured live: banner timeouts with a healthy
+   listener, fixed by this raise + restart).  Appended once,
+   idempotent via the marker comment.  Implemented as
+   read-whole + write_file (not an r+ append): on a fresh upper
+   sshd_config is lower-only, and write_file's create/truncate
+   is what reliably copies it up (an r+ append through the
+   overlay silently went nowhere -- measured live).  Missing
+   sshd_config (non-Debian image) is fine. */
+static void
+ensure_sshd_maxstartups (void)
+{
+  static const char tuning[] =
+    "\n# subhurd-init: raise pre-auth slots (nested sshd-session\n"
+    "# children can wedge in the privsep rendezvous and exhaust\n"
+    "# the default 10:30:100).\n"
+    "MaxStartups 100:30:200\n";
+  static const char marker[] = "subhurd-init: raise pre-auth slots";
+  const char *path = "/etc/ssh/sshd_config";
+  FILE *f = fopen (path, "r");
+  char *contents, *grown;
+  struct stat st;
+  long len;
+  size_t tlen = strlen (tuning);
+
+  if (! f)
+    {
+      if (errno != ENOENT)
+	console ("subhurd-init: open %s: %s\n", path, strerror (errno));
+      return;
+    }
+  if (fstat (fileno (f), &st) < 0 || st.st_size < 0
+      || ! (contents = malloc ((size_t) st.st_size + 1)))
+    {
+      console ("subhurd-init: size %s: %s\n", path, strerror (errno));
+      fclose (f);
+      return;
+    }
+  len = (long) st.st_size;
+  if (fread (contents, 1, len, f) != (size_t) len)
+    {
+      console ("subhurd-init: read %s: %s\n", path, strerror (errno));
+      free (contents);
+      fclose (f);
+      return;
+    }
+  fclose (f);
+  contents[len] = '\0';
+  if (memmem (contents, len, marker, sizeof marker - 1))
+    {
+      free (contents);
+      return;
+    }
+  grown = malloc (len + tlen + 1);
+  if (! grown)
+    {
+      console ("subhurd-init: grow %s: %s\n", path, strerror (errno));
+      free (contents);
+      return;
+    }
+  memcpy (grown, contents, len);
+  memcpy (grown + len, tuning, tlen + 1);
+  free (contents);
+  if (write_file (path, grown, len + tlen, 0644) < 0)
+    console ("subhurd-init: MaxStartups append failed (next boot retries)\n");
+  free (grown);
+}
+
 /* Apply the first-boot mask list, or confirm the subhurd was
    masked before and only top up idempotent hooks.  Split out
    of main so main stays: parse argv, switch roots, hand off.
@@ -438,6 +511,7 @@ apply_masks (const char *name, const char *ip, const char *gateway,
 	      ensure_hostkey_hook ();
 	      ensure_pfinet_hook ();
 	      ensure_ssh_probe_removed ();
+	      ensure_sshd_maxstartups ();
 	      ensure_bash_as_sh ();
 	      sync ();
 	      return 1;
@@ -611,6 +685,7 @@ apply_masks (const char *name, const char *ip, const char *gateway,
   ensure_hostkey_hook ();
   ensure_pfinet_hook ();
   ensure_ssh_probe_removed ();
+  ensure_sshd_maxstartups ();
   ensure_bash_as_sh ();
 
   /* Operator-supplied extra masks run last, after the built-in list

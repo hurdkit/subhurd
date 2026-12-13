@@ -37,8 +37,11 @@ esac
 [ "$OLD" != "$NEW" ] || { echo "subhurd-rename: OLD and NEW are the same" >&2; exit 2; }
 
 OLDDIR=$BASE/$OLD
+LDIR=$(subhurd_find_local "$OLD")
+[ -n "$LDIR" ] && OLDDIR=$LDIR
 NEWDIR=$BASE/$NEW
 [ -d "$OLDDIR" ] || { echo "subhurd-rename: no such subhurd $OLD" >&2; exit 1; }
+subhurd_refuse_local "subhurd-rename" "$OLDDIR" || exit 1
 [ ! -e "$NEWDIR" ] || { echo "subhurd-rename: $NEW already exists" >&2; exit 1; }
 [ ! -e "$STORE/upper/$NEW" ] || { echo "subhurd-rename: upper for $NEW already exists" >&2; exit 1; }
 

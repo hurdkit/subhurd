@@ -61,10 +61,13 @@ case "$NAME" in
   eph-*) echo "subhurd-snapshot: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
 esac
 DIR=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+[ -n "$LDIR" ] && DIR=$LDIR
 UPPER=$STORE/upper/$NAME
 
 [ -d "$DIR" ] || { echo "subhurd-snapshot: no such subhurd $NAME" >&2; exit 1; }
 [ -d "$UPPER" ] || { echo "subhurd-snapshot: $NAME has no upper yet (never booted)" >&2; exit 1; }
+subhurd_refuse_local "subhurd-snapshot" "$DIR" || exit 1
 
 # Refuse a live boot: cp -a of a mutating upper is torn (pager
 # cache flushes and child writes race the copy).

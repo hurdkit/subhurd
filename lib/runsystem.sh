@@ -1,4 +1,4 @@
-# subhurd-init hook: start pfinet as a child-proc citizen (see
+# subhurd-init hook retry: start pfinet as a child-proc citizen, mux gated (see
 # subhurd-init.c).  Must precede rcS networking.
 # Parent mux for nested children (full B): a second eth-multiplexer
 # bridged to this subhurd's own eth0 device gives nested children
@@ -18,14 +18,32 @@
 # mux's cwd (observed live).  Eth0 here is the boot -f mapping to
 # the top-level mux slot, so frames for locally-addressed vdev
 # MACs are suppressed from leaking upstream by the top mux.
-/usr/bin/settrans -a /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0 </etc/hostname >>/var/log/nullhook.log 2>&1
-/usr/bin/settrans -a /servers/socket/2 /hurd/pfinet -6 /servers/socket/26 --interface=/dev/eth0m/0 --interface=eth0
+# The mux and dual-interface pfinet are ONLY for mux hosts
+# (depth <= 1 non-local boots): subhurd-boot writes
+# /etc/subhurd-parent-mux only into such a child's upper.  Every
+# other child (top-level depth-0 children, and depth-2+
+# grandchildren such as parent-local records, whose own
+# /dev/eth0m is their boot -f mapping to the parent's mux slot)
+# must run the plain single-interface pfinet on eth0: with the mux
+# hook a grandchild binds /dev/eth0m/0 in its own namespace (its
+# boot -f slot device, not a gateway vdev), ifup configures an
+# address pfinet never queued on (no sockets queued, banner
+# connects hang pre-auth forever), and ICMP still answers via the
+# promiscuous eth0 device, masking the breakage (measured live
+# 2026-12-12: lk1 pfinet had {/dev/eth0m/0, eth0} with the address
+# on the unqueued device).
+if [ -f /etc/subhurd-parent-mux ]; then
+for i in 1 2 3; do /usr/bin/settrans -a /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0 </etc/hostname >>/var/log/nullhook.log 2>&1 && break; sleep 2; done
+for i in 1 2 3; do /usr/bin/settrans -a /servers/socket/2 /hurd/pfinet -6 /servers/socket/26 --interface=/dev/eth0m/0 --interface=eth0 && break; sleep 2; done
+else
+for i in 1 2 3; do /usr/bin/settrans -a /servers/socket/2 /hurd/pfinet -6 /servers/socket/26 --interface=eth0 && break; sleep 2; done
+fi
 # Child-citizen pflocal on /dev/log: sshd-session's fork reauth of
 # its log socket fd must rendezvous on the child's auth; a log
 # socket served by the top level's (autostarted) pflocal wedges
 # the fork forever.  Started here so it is parented by the child
 # proc server with the child's auth (see ensure_pfinet_hook).
-/usr/bin/settrans -a /dev/log /hurd/pflocal
+for i in 1 2 3; do /usr/bin/settrans -a /dev/log /hurd/pflocal && break; sleep 2; done
 # Child-citizen null on /dev/null: every rc script redirects to
 # /dev/null and forks with the fd held; fork reauth of a
 # top-auth null protid would wedge on the child's auth.  Start

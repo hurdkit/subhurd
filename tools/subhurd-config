@@ -36,8 +36,11 @@ case "$NAME" in
   eph-*) echo "subhurd-config: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
 esac
 DIR=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+[ -n "$LDIR" ] && DIR=$LDIR
 [ -d "$DIR" ] || { echo "subhurd-config: no such subhurd $NAME" >&2; exit 1; }
 [ -f "$DIR/config" ] || { echo "subhurd-config: $NAME has no config" >&2; exit 1; }
+subhurd_refuse_local "subhurd-config" "$DIR" || exit 1
 
 if [ $# -eq 1 ]; then
   cat "$DIR/config"

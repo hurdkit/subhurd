@@ -1,8 +1,27 @@
 #!/bin/bash
 # subhurd-list: directory listing plus config cats.
-# There is no registry: the directories are the
-# record.  STATE is a pidfile guess (use subhurd-status for an
-# sshd health check):
+# There is no registry beyond the directories themselves, and TWO
+# registries exist (Option B): the caller's $BASE and, inside a
+# parent, its private registry.  What list shows depends on where
+# it runs, because the merged view otherwise lies in both
+# directions (measured live: inside pftest, the old list printed
+# every unrelated top record, read pftest itself as stale, and
+# hinted restarts the inside operator cannot perform):
+#
+#   top level (no marker): every $BASE record EXCEPT parent-local
+#     ones (local=1 rows are not top citizens; their pidfiles name
+#     parent-namespace tasks kill -0 cannot judge).  A note names
+#     each owning parent with local children.
+#   inside a parent (marker): DESCENDANTS ONLY -- (a) this
+#     parent's private children (local records under
+#     $BASE/local/<self>/, real in-namespace liveness), then
+#     (b) full-B children recorded with parent=<self> in the
+#     merged view (read-only rows: their boot/splice live
+#     top-side; manage from the top level).  Everything else is
+#     hidden.  Deeper descendants appear when listing from
+#     inside their own parent; the subtree stays confined.
+#
+# STATE is a pidfile guess (use subhurd-status for a health check):
 #   running   boot pid live (splice alone no longer counts: a dead
 #             child with a live splice read as running here before)
 #   stopped   $DIR/stopped marker (subhurd-stop) and boot dead
@@ -13,8 +32,9 @@
 # automatically (restart the stale subhurd with `subhurd-add NAME`,
 # or remove it with `subhurd-del NAME`).
 #
-# The size column is the overlay upper size: du of
-# $SUBHURD_UPPER_STORE/upper/<NAME> (0 when the upper is absent).
+# The size column is the overlay upper size: du of the registry's
+# upper/<NAME> (0 when the upper is absent).  Private children's
+# uppers live in the private registry's upper-store.
 _lib="$(dirname "$0")/subhurd-lib.sh"
 [ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
 . "$_lib"
@@ -24,53 +44,111 @@ case "${1:-}" in
   -h|--help)
     echo "usage: subhurd-list"
     echo "List persistent and ephemeral subhurds (state is a pidfile guess; see subhurd-status)."
+    echo "At the top level: all records except parent-local ones (noted).  Inside a parent: descendants only."
     exit 0 ;;
 esac
 
+SELF=$(subhurd_marker_parent)
 printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s %s\n' \
   NAME IP SLOT UPPER-KIB PORT PARENT MODE QUOTA-KIB STATE
-for d in $BASE/*/; do
-  [ -f "$d/config" ] || continue
-  NAME=${d%/}; NAME=${NAME##*/}
-  [ "$NAME" = bin ] && continue
-  IP=$(awk '/^ip /{print $2}' "$d/config")
-  SLOT=$(awk '/^slot /{print $2}' "$d/config")
-  PORT=$(awk '/^port /{print $2}' "$d/config")
-  MODE=$(awk '/^mode /{print $2}' "$d/config")
-  PARENT=$(awk '/^parent /{print $2}' "$d/config")
-  [ -n "$PARENT" ] || PARENT=top
-  QUOTA=$(awk '/^quota /{print $2}' "$d/config")
-  case "$QUOTA" in ''|*[!0-9]*) QUOTA=0 ;; esac
-  KIB=
-  if [ -d "$STORE/upper/$NAME" ]; then
-    KIB=$(du -sk "$STORE/upper/$NAME" 2>/dev/null | cut -f1)
+
+# list_row DIR STORE HINTMODE: print one row for record DIR (upper
+# under STORE/upper/<name>).  HINTMODE: manage | readonly (inside
+# parent viewing a full-B descendant: no restart/del hints, the
+# top level owns it).  eph-* never gets a persistent hint.
+list_row () {
+  _d=$1; _store=$2; _hint=$3
+  _name=${_d%/}; _name=${_name##*/}
+  _ip=$(awk '/^ip /{print $2}' "$_d/config")
+  _slot=$(awk '/^slot /{print $2}' "$_d/config")
+  _port=$(awk '/^port /{print $2}' "$_d/config")
+  _mode=$(awk '/^mode /{print $2}' "$_d/config")
+  _parent=$(awk '/^parent /{print $2}' "$_d/config")
+  [ -n "$_parent" ] || _parent=top
+  _quota=$(awk '/^quota /{print $2}' "$_d/config")
+  case "$_quota" in ''|*[!0-9]*) _quota=0 ;; esac
+  _kib=
+  if [ -d "$_store/upper/$_name" ]; then
+    # Bounded with SIGKILL (TERM cannot interrupt a du stuck in a
+    # translator relay read, and -k escalation proved ineffective
+    # guest-side -- measured): partial output on kill reads as
+    # the partial total or 0, never a hang.  Exact du inside a
+    # parent is impractical anyway (per-file relay RPCs).
+    _kib=$(timeout -s KILL 5 du -sk "$_store/upper/$_name" 2>/dev/null | cut -f1)
   fi
-  STATE=
   # Only the boot pid says the child is up: the splice is a
   # host-side forwarder that happily outlives a dead child.
-  if [ -f "$d/pids/boot" ] && kill -0 "$(cat "$d/pids/boot" 2>/dev/null)" 2>/dev/null; then
-    STATE=running
-  elif [ -f "$d/stopped" ]; then
-    STATE=stopped
+  # Readonly (full-B descendant viewed from inside its parent)
+  # rows skip the pid test entirely: the pidfile names a
+  # top-namespace pid whose kill -0 relays cross-namespace with
+  # no timeout (measured hang inside pftest).
+  _state=
+  if [ "$_hint" = readonly ]; then
+    _state=top-managed
+  elif [ -f "$_d/pids/boot" ] && kill -0 "$(cat "$_d/pids/boot" 2>/dev/null)" 2>/dev/null; then
+    _state=running
+  elif [ -f "$_d/stopped" ]; then
+    _state=stopped
   else
-    STATE=stale
+    _state=stale
   fi
   printf '%-16s %-12s %-4s %-8s %-40s %-16s %-6s %s %s\n' \
-    "$NAME" "$IP" "$SLOT" "${KIB:-0}" "$PORT" "$PARENT" "$MODE" "$QUOTA" "$STATE"
+    "$_name" "$_ip" "$_slot" "${_kib:-0}" "$_port" "$_parent" "$_mode" "$_quota" "$_state"
   # Over quota: the upper has outgrown its recorded cap (writes now
   # fail EDQUOT at the overlay; free space or raise with
   # subhurd-config NAME quota=...).
-  if [ "$QUOTA" -gt 0 ] 2>/dev/null && [ "${KIB:-0}" -gt "$QUOTA" ] 2>/dev/null; then
-    echo "  warning: $NAME upper ${KIB} KiB exceeds quota $QUOTA KiB (EDQUOT on growth)"
+  if [ "$_quota" -gt 0 ] 2>/dev/null && [ "${_kib:-0}" -gt "$_quota" ] 2>/dev/null; then
+    echo "  warning: $_name upper ${_kib} KiB exceeds quota $_quota KiB (EDQUOT on growth)"
   fi
-  case "$NAME" in
+  case "$_name" in
     eph-*) ;;
     *)
-      if [ "$STATE" = stale ]; then
-        echo "  hint: restart with 'subhurd-add $NAME' (slot reclaimed automatically) or remove with 'subhurd-del $NAME'"
-      elif [ "$STATE" = stopped ]; then
-        echo "  hint: restart with 'subhurd-start $NAME' or remove with 'subhurd-del $NAME'"
+      if [ "$_hint" = readonly ]; then
+        echo "  hint: $_name is a full-B descendant; manage it from the top level (subhurd-add/del there)"
+      elif [ "$_state" = stale ]; then
+        echo "  hint: restart with 'subhurd-add $_name' (slot reclaimed automatically) or remove with 'subhurd-del $_name'"
+      elif [ "$_state" = stopped ]; then
+        echo "  hint: restart with 'subhurd-start $_name' or remove with 'subhurd-del $_name'"
       fi ;;
   esac
-done
+  unset _d _store _hint _name _ip _slot _port _mode _parent _quota _kib _state
+}
+
+if [ -n "$SELF" ]; then
+  # Inside a parent: descendants only.
+  LOCAL_ROOT=$BASE/local/$SELF
+  LOCAL_STORE=$LOCAL_ROOT/upper-store
+  for d in "$LOCAL_ROOT"/*/; do
+    [ -f "$d/config" ] || continue
+    list_row "$d" "$LOCAL_STORE" manage
+  done
+  for d in "$BASE"/*/; do
+    [ -f "$d/config" ] || continue
+    [ "$(awk '/^parent /{print $2}' "$d/config" 2>/dev/null)" = "$SELF" ] || continue
+    list_row "$d" "$STORE" readonly
+  done
+  unset LOCAL_ROOT LOCAL_STORE
+else
+  # Top level: all records except parent-local ones.
+  for d in $BASE/*/; do
+    [ -f "$d/config" ] || continue
+    NAME=${d%/}; NAME=${NAME##*/}
+    [ "$NAME" = bin ] && continue
+    [ "$NAME" = local ] && continue
+    if subhurd_is_local "$d"; then
+      continue
+    fi
+    list_row "$d" "$STORE" manage
+  done
+  # Note parents owning private children (records stay hidden).
+  for pd in "$BASE/local"/*/; do
+    [ -d "$pd" ] || continue
+    _n=0
+    for d in "$pd"/*/; do
+      [ -f "$d/config" ] && _n=$((_n+1))
+    done
+    [ "$_n" -gt 0 ] && echo "note: ${pd##*/} has $_n parent-local subhurd(s) (manage inside ${pd##*/}; not listed here)"
+  done
+  unset pd _n
+fi
 exit 0

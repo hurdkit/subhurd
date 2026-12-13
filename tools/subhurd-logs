@@ -57,8 +57,15 @@ case "$LINES" in
   ''|*[!0-9]*) [ -n "$LINES" ] && { echo "subhurd-logs: bad -n value: $LINES" >&2; exit 2; } ;;
 esac
 subhurd_valid_name "$NAME" || { echo "subhurd-logs: bad NAME: $NAME" >&2; exit 2; }
+# Resolve local-first inside a parent (read-only tool; a private
+# record's console/mount live under the private registry).
 DIR=$BASE/$NAME
 MOUNT=$MNT_ROOT/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+if [ -n "$LDIR" ]; then
+  DIR=$LDIR
+  MOUNT=$(dirname "$LDIR")/mnt/$NAME
+fi
 
 [ -d "$DIR" ] || { echo "subhurd-logs: no such subhurd $NAME" >&2; exit 1; }
 

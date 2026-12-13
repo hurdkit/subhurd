@@ -1,17 +1,21 @@
 # subhurd Hurd patches
 
 Local patches applied to copies of the pinned `3p/hurd` tree (which
-is never modified in place). Numbers are stable; retired features
-are deleted, not renumbered-around.
+is never modified in place). Numbers are stable for live patches;
+retired features are deleted. 0003 was previously used by a retired
+getallpids-relay prototype (deleted, never shipped) and is reused
+here for a different feature; git history has both.
 
 | Patch | File(s) | Purpose | Applied by |
 |---|---|---|---|
 | 0001 | `libdiskfs/boot-start.c`, `libdiskfs/opts-std-startup.c` | `boot --file-root`: hand the overlay root port to the bootstrap fs; forward `--subhurd-root-port`/`--subhurd-overlay-port` and the kernel task to pid 1 (`/hurd/subhurd-init`, then `/hurd/startup`) | `Makefile` BOOT_BUILD (into `boot`) and `mkbootstrap.py` (into hurdkit build-copy libdiskfs → `ext2fs.static`) |
 | 0002 | `startup/startup.c` | Accept `--subhurd-overlay-port`; register the child's auth+proc handles on the overlay via `fsys_init` (cross-auth relay registration) | `mkbootstrap.py` (transiently, into hurdkit build copy → `startup.static`, restored pristine after) |
+| 0003 | `boot/boot.c` | Namespace-port handoff: optional listener thread handing a `COPY_SEND` of `task_notification_port` to top-level helpers over a local socket at `$SUBHURD_PROC_NS_SOCK` (env-optional; unset = stock behavior), so `subhurd-top` can enumerate the subhurd namespace without ssh | `Makefile` BOOT_BUILD (into `boot`, after 0001) |
 
 Retired: former 0001 (libstore delta class), the MSI-stub patch
 (needed only while the toolchain-installed `device.defs` declared
 MSI routines our gnumach does not export; fixed by installing our
-`device.defs` from `3p/gnumach`), and 0004 (startup skip-reauth
-stopgap) were removed with the delta-store design; see git
-history.
+`device.defs` from `3p/gnumach`), 0004 (startup skip-reauth
+stopgap), and the 0003 getallpids-relay prototype (caller-handle
+keyed; unreachable top-side, see `stuff/subhurd_top_plan.md`) were
+removed with their designs; see git history.

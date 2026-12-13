@@ -65,7 +65,7 @@ mkdead () { # name: boot pid dead
 for s in subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
          subhurd-export subhurd-apply \
          subhurd-net-setup subhurd-teardown subhurd-stop subhurd-start \
-         subhurd-restart subhurd-status subhurd-logs subhurd-console \
+         subhurd-restart subhurd-status subhurd-top subhurd-logs subhurd-console \
          subhurd-snapshot subhurd-clone subhurd-rename subhurd-config subhurd-gc; do
   bash "$ROOT/tools/$s" --help >/dev/null 2>&1
   rc=$?
@@ -94,6 +94,45 @@ case "$out" in *state\ stale*) echo "ok: dead boot = stale";; *) echo "FAIL: sta
 echo $$ > "$SUBHURD_BASE/demo/pids/splice"
 out=$(bash "$ROOT/tools/subhurd-list")
 case "$out" in *"demo"*stale*) echo "ok: list splice-alone = stale";; *) echo "FAIL: list splice-alone: $out"; FAILURES=$((FAILURES+1));; esac
+
+# --- top tool refusals + status Phase 1 fields -----------------------
+expect_rc 1 "top missing NAME" bash "$ROOT/tools/subhurd-top" nosuch
+expect_rc 2 "top bad NAME" bash "$ROOT/tools/subhurd-top" '../etc'
+expect_rc 2 "top refuses eph" bash "$ROOT/tools/subhurd-top" eph-x
+out=$(bash "$ROOT/tools/subhurd-status" demo)
+case "$out" in *"quota-kib "*) echo "ok: status quota-kib field";; *) echo "FAIL: status quota: $out"; FAILURES=$((FAILURES+1));; esac
+case "$out" in *"pids boot "*) echo "ok: status pids field";; *) echo "FAIL: status pids: $out"; FAILURES=$((FAILURES+1));; esac
+case "$out" in *"age-s "*) echo "ok: status age-s field";; *) echo "FAIL: status age: $out"; FAILURES=$((FAILURES+1));; esac
+
+# --- top ns-socket path (patch 0003): stub helper + socket ----------
+# Stub helper: --ns prints hurd-long-shaped rows, rc 0; pid form rc 1
+# (simulates namespace-boot ESRCH).  Socket existence gates the path.
+cat > "$SUBHURD_BASE/bin/subhurd-proc-list" <<'EOS'
+#!/bin/sh
+if [ "$1" = "--ns" ]; then
+  printf 'PID TH UID PPID PGRP SESS NTH\n'
+  printf '  1 1 0 0 1 1 1 100KiB 200KiB 0.0%% 0:00.01 0:00.00 /hurd/init\n'
+  exit 0
+fi
+exit 1
+EOS
+chmod +x "$SUBHURD_BASE/bin/subhurd-proc-list"
+echo $$ > "$SUBHURD_BASE/demo/pids/boot"
+# No socket yet: top must NOT take the ns path (helper --ns gated).
+out=$(bash "$ROOT/tools/subhurd-top" demo 2>/dev/null); rc=$?
+case "$out" in *"(via ns"*) echo "FAIL: top ns without socket: $out"; FAILURES=$((FAILURES+1));; *) echo "ok: top ns gated on socket existence";; esac
+# With a socket present: ns path taken despite pid-form failure.
+python3 -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.bind('$SUBHURD_BASE/demo/pids/proc-ns.sock'); s.close()" 2>/dev/null || touch "$SUBHURD_BASE/demo/pids/proc-ns.sock"
+out=$(bash "$ROOT/tools/subhurd-top" demo 2>/dev/null); rc=$?
+case "$out" in *"(via ns"*) echo "ok: top via ns with socket present";; *) echo "FAIL: top via ns: rc=$rc $out"; FAILURES=$((FAILURES+1));; esac
+case "$out" in *"/hurd/init"*) echo "ok: top ns prints helper rows";; *) echo "FAIL: top ns rows: $out"; FAILURES=$((FAILURES+1));; esac
+rm -f "$SUBHURD_BASE/demo/pids/proc-ns.sock"
+# Dead boot + garbage pidfile must not block the ns path either.
+echo garbage > "$SUBHURD_BASE/demo/pids/boot"
+python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.bind('$SUBHURD_BASE/demo/pids/proc-ns.sock'); s.close()" 2>/dev/null || touch "$SUBHURD_BASE/demo/pids/proc-ns.sock"
+out=$(bash "$ROOT/tools/subhurd-top" demo 2>/dev/null); rc=$?
+case "$out" in *"(via ns"*) echo "ok: top ns despite garbage boot pidfile";; *) echo "FAIL: top ns garbage pid: rc=$rc $out"; FAILURES=$((FAILURES+1));; esac
+rm -f "$SUBHURD_BASE/demo/pids/proc-ns.sock" "$SUBHURD_BASE/bin/subhurd-proc-list"
 
 # --- stop writes marker; start clears it (stubbed add) ---------------
 echo $$ > "$SUBHURD_BASE/demo/pids/boot"
@@ -238,7 +277,23 @@ grep -q 'FABRIC3=\$((2 + DEPTH))' "$ROOT/tools/subhurd-add" \
 grep -q 'default_gateway' "$ROOT/src/masks.c" \
   && echo "ok: gateway derived from /24 in init" || { echo "FAIL: gateway derivation missing"; FAILURES=$((FAILURES+1)); }
 grep -q -- '--interface=/dev/eth0m/0' "$ROOT/lib/runsystem.sh" \
-  && echo "ok: dual-interface pfinet in hook" || { echo "FAIL: dual pfinet missing from hook"; FAILURES=$((FAILURES+1)); }
+  && echo "ok: dual-interface pfinet in hook (depth-1 branch)" || { echo "FAIL: dual pfinet missing from hook"; FAILURES=$((FAILURES+1)); }
+grep -q 'subhurd-parent-mux' "$ROOT/lib/runsystem.sh" "$ROOT/tools/subhurd-boot" \
+  && echo "ok: parent-mux marker gates hook (depth-2 safe)" || { echo "FAIL: parent-mux marker missing"; FAILURES=$((FAILURES+1)); }
+grep -q -- '--interface=eth0 && break' "$ROOT/lib/runsystem.sh" \
+  && echo "ok: plain pfinet branch for non-parents" || { echo "FAIL: plain pfinet branch missing"; FAILURES=$((FAILURES+1)); }
+# Hook settrans retry (depth-2 wedge fix): hook-time translator
+# children died at boot under nested procs, leaving /dev/log on the
+# parent's pflocal (child sshd reauth then never rendezvoused).
+# Each active install is wrapped in a bounded sleep-retry; the
+# marker in hooks.c must match the hook's first line so existing
+# uppers get the new span spliced in.
+grep -q 'for i in 1 2 3; do /usr/bin/settrans -a /dev/log /hurd/pflocal && break' "$ROOT/lib/runsystem.sh" \
+  && echo "ok: pflocal hook retry" || { echo "FAIL: pflocal hook retry missing"; FAILURES=$((FAILURES+1)); }
+[ "$(grep -c 'for i in 1 2 3; do /usr/bin/settrans -a /servers/socket/2 /hurd/pfinet' "$ROOT/lib/runsystem.sh")" -eq 2 ] \
+  && echo "ok: pfinet hook retries both branches" || { echo "FAIL: pfinet hook retry missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'subhurd-init hook retry:' "$ROOT/src/hooks.c" "$ROOT/lib/runsystem.sh" \
+  && echo "ok: hook retry marker synced" || { echo "FAIL: hook retry marker out of sync"; FAILURES=$((FAILURES+1)); }
 grep -q 'eth-multiplexer --interface=/dev/eth0' "$ROOT/lib/runsystem.sh" \
   && echo "ok: parent mux in hook" || { echo "FAIL: parent mux missing from hook"; FAILURES=$((FAILURES+1)); }
 grep -q 'dev/eth0m/\$SLOT' "$ROOT/tools/subhurd-boot" \
@@ -265,10 +320,23 @@ grep -q 'SO_REUSEADDR' "$ROOT/src/tcpsplice.c" \
   && echo "ok: tcpsplice SO_REUSEADDR" || { echo "FAIL: SO_REUSEADDR missing"; FAILURES=$((FAILURES+1)); }
 grep -q '_any' "$ROOT/tools/subhurd-teardown" \
   && echo "ok: teardown waits for splice reap" || { echo "FAIL: teardown splice wait missing"; FAILURES=$((FAILURES+1)); }
+# Teardown latency (live-measured 2026-12-12): one grep scan, parallel
+# TERM under one shared grace, bounded goaway.  The old serial shape
+# (per-pidfile 10s grace x3 + sleep 2/1 + 30s goaway + up to 14 shell-
+# loop /proc scans) stacked to ~32-37s on wedged processes; these pins
+# keep the fast shape from regressing to it.
+grep -q 'scan_procs ()' "$ROOT/tools/subhurd-teardown" \
+  && grep -q "grep -a '' /proc" "$ROOT/tools/subhurd-teardown" \
+  && echo "ok: teardown single grep scan" || { echo "FAIL: teardown scan_procs missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'TERM_GRACE_STEPS=10' "$ROOT/tools/subhurd-teardown" \
+  && echo "ok: teardown shared TERM grace" || { echo "FAIL: teardown shared grace missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'GOAWAY_TIMEOUT=10' "$ROOT/tools/subhurd-teardown" \
+  && echo "ok: teardown bounded goaway" || { echo "FAIL: teardown goaway bound missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'pids/splice' "$ROOT/tools/subhurd-claim-slot" \
   && echo "ok: claim-slot splice guard" || { echo "FAIL: claim-slot splice guard missing"; FAILURES=$((FAILURES+1)); }
-grep -q '/dev/tcp/127\.0\.0\.1/\$PORT' "$ROOT/tools/subhurd-status" \
-  && echo "ok: status probes splice port" || { echo "FAIL: status splice probe missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'subhurd_banner_ok 127\.0\.0\.1' "$ROOT/tools/subhurd-status" \
+  && grep -q 'subhurd_banner_ok ()' "$ROOT/lib/subhurd-lib.sh" \
+  && echo "ok: status probes splice port (shared banner helper)" || { echo "FAIL: status splice probe missing"; FAILURES=$((FAILURES+1)); }
 # First-boot readiness: add must wait for a real SSH banner, not a
 # bare connect (a connect succeeds against the splice long before
 # the child's sshd listens, so add returned "ready" and the first
@@ -352,6 +420,33 @@ case "$out" in
   *"exceeds the supported nesting depth"*) echo "FAIL: depth-3 child wrongly cap-refused: $out"; FAILURES=$((FAILURES+1)) ;;
   *) echo "ok: depth-3 child passes cap (fails later on fixture: rc=$rc)" ;;
 esac
+
+# --- restart guard with NO pidfiles (regression) --------------------------
+# An existing record whose pidfiles were never written (aborted
+# create, manual cleanup) must not abort add under set -e:
+# $(cat missing) exits 1 and, as an assignment, kills the script
+# silently with rc 0.  Fixture: top-level record (parent top, so
+# the restart path needs no parent ssh), config exists, pids/
+# empty, slot already claimed.  Add must proceed past the guard:
+# teardown (stub) runs, slot reclaimed, boot launched (pids/boot
+# written).  With the bug it exits 0 before any of that.
+mkdir -p "$SUBHURD_BASE/nopids/pids" "$STORE/upper/nopids" "$SUBHURD_BASE/.slots/16"
+printf 'name nopids\nslot 16\nip 10.0.2.26\nmux eth0m/16\nport 2216\nmode persistent\ncreated 1\nparent top\ndepth 0\n' \
+  > "$SUBHURD_BASE/nopids/config"
+: > "$SUBHURD_TEARDOWN_LOG"
+# Bound the run: past the guard, add launches boot and polls for
+# an sshd banner that will never come on this host fixture.
+# SUBHURD_SSH_TIMEOUT=1 keeps the poll to one iteration; the
+# outer timeout is the belt.  The assertions below (teardown
+# stub invoked, pids/boot written) are what distinguish fixed
+# from broken -- with the bug, neither happens and rc is 0.
+out=$(SUBHURD_SSH_TIMEOUT=1 timeout 30 bash "$ROOT/tools/subhurd-add" nopids 2>&1); rc=$?
+if [ -f "$SUBHURD_BASE/nopids/pids/boot" ] \
+   && grep -q -- "nopids --keep-upper" "$SUBHURD_TEARDOWN_LOG"; then
+  echo "ok: add proceeds past guard with no pidfiles (teardown+boot)"
+else
+  echo "FAIL: add with no pidfiles aborted at guard (rc=$rc): $out"; FAILURES=$((FAILURES+1))
+fi
 
 # --- gc residue retry (behavioral) -----------------------------------------
 # An orphan upper whose proc-like dir cannot be unlinked on the
@@ -528,6 +623,106 @@ expect_rc 1 "apply refuses crafted tar" bash "$ROOT/tools/subhurd-apply" fork2 "
 # Bad .deleted line refused.
 mkdir -p "$T/baddeleted" && printf '../escape\n' > "$T/baddeleted/.deleted"
 expect_rc 1 "apply refuses bad .deleted" bash "$ROOT/tools/subhurd-apply" fork2 "$T/baddeleted"
+
+# --- parent-local (Option B) ----------------------------------------------
+# Marker defaulting + private registry + descendant list + top
+# refusal.  Fixture: parent `par` (slot 8, top record) with marker
+# file (SUBHURD_ID_FILE) naming it.  Inside-mode add must create
+# the record under $BASE/local/par/<name> with local=1, private
+# fabric IP (10.0.(16+8).x), parent-of-record, and claim its slot
+# in the PRIVATE registry -- never the top one.  Boot/prep cannot
+# run on the host (no Hurd/ifconfig vdev), so adds are bounded:
+# record + slot assertions distinguish landed-vs-refused; the
+# banner poll fail (SSH_TIMEOUT=1) after boot launch is expected
+# fixture noise, exactly like the nopids case above.
+mkdir -p "$SUBHURD_BASE/par/pids" "$SUBHURD_BASE/local" "$T/idfile.d"
+printf 'name par\nslot 8\nip 10.0.2.18\nmux eth0m/8\nport 2208\nmode persistent\ncreated 1\nparent top\ndepth 0\n' \
+  > "$SUBHURD_BASE/par/config"
+mkdir -p "$SUBHURD_BASE/.slots/8"
+printf 'par\n' > "$T/idfile.d/subhurd-id"
+# Mismatch: explicit --parent disagreeing with the marker refused.
+out=$(SUBHURD_ID_FILE=$T/idfile.d/subhurd-id bash "$ROOT/tools/subhurd-add" whatever --parent other 2>&1); rc=$?
+case "$out" in
+  *"disagrees with this subhurd"*) echo "ok: inside-parent --parent mismatch refused";;
+  *) echo "FAIL: mismatch not refused rc=$rc: $out"; FAILURES=$((FAILURES+1));;
+esac
+# Defaulting: omitted --parent inside creates a local record.
+out=$(SUBHURD_ID_FILE=$T/idfile.d/subhurd-id SUBHURD_SSH_TIMEOUT=1 timeout 30 bash "$ROOT/tools/subhurd-add" lk1 2>&1); rc=$?
+LCFG=$SUBHURD_BASE/local/par/lk1/config
+if [ -f "$LCFG" ] \
+   && grep -qx 'local 1' "$LCFG" \
+   && grep -qx 'parent par' "$LCFG" \
+   && grep -q '^ip 10\.0\.24\.' "$LCFG" \
+   && [ -d "$SUBHURD_BASE/local/par/.slots/$(awk '/^slot /{print $2}' "$LCFG")" ] \
+   && [ ! -e "$SUBHURD_BASE/lk1" ]; then
+  echo "ok: inside-parent add creates local record (private fabric, private slot)"
+else
+  echo "FAIL: local add record wrong (rc=$rc): $out"; cat "$LCFG" 2>/dev/null; ls "$SUBHURD_BASE/local/par/" 2>/dev/null; FAILURES=$((FAILURES+1))
+fi
+# Explicit matching --parent inside also works (restart path:
+# record exists, boot dead on host -> teardown stub + relaunch).
+out=$(SUBHURD_ID_FILE=$T/idfile.d/subhurd-id SUBHURD_SSH_TIMEOUT=1 timeout 30 bash "$ROOT/tools/subhurd-add" lk1 --parent par 2>&1); rc=$?
+case "$out" in
+  *"disagrees"*) echo "FAIL: matching --parent refused: $out"; FAILURES=$((FAILURES+1));;
+  *) echo "ok: explicit matching --parent accepted inside";;
+esac
+# List inside: descendants only (lk1 shown; unrelated top rows and
+# par itself hidden).
+out=$(SUBHURD_ID_FILE=$T/idfile.d/subhurd-id bash "$ROOT/tools/subhurd-list" 2>&1)
+case "$out" in
+  *lk1*) echo "ok: inside list shows private child";;
+  *) echo "FAIL: inside list missing lk1: $out"; FAILURES=$((FAILURES+1));;
+esac
+case "$out" in
+  *demo*) echo "FAIL: inside list leaked unrelated record"; FAILURES=$((FAILURES+1));;
+  *) echo "ok: inside list hides unrelated records";;
+esac
+# List at top: local record hidden, owner note printed.
+out=$(bash "$ROOT/tools/subhurd-list" 2>&1)
+case "$out" in
+  *lk1*) echo "FAIL: top list leaked local record"; FAILURES=$((FAILURES+1));;
+  *"parent-local"*) echo "ok: top list hides local record with owner note";;
+  *) echo "FAIL: top list missing owner note: $out"; FAILURES=$((FAILURES+1));;
+esac
+# Top-level refused lifecycle on a local record (forged top copy
+# of lk1 under $BASE, as a merged-view copy-up could produce):
+# del/stop/start refuse with manage-inside; status reports stale
+# with the pointer (read-only census).
+mkdir -p "$SUBHURD_BASE/lk1/pids"
+cp "$LCFG" "$SUBHURD_BASE/lk1/config"
+expect_rc 1 "top del refuses local" bash "$ROOT/tools/subhurd-del" lk1
+expect_rc 1 "top stop refuses local" bash "$ROOT/tools/subhurd-stop" lk1
+expect_rc 1 "top start refuses local" bash "$ROOT/tools/subhurd-start" lk1
+out=$(bash "$ROOT/tools/subhurd-status" lk1 2>&1); rc=$?
+case "$out" in
+  *"parent-local"*manage\ inside*) echo "ok: top status reports local pointer";;
+  *) echo "FAIL: top status local rc=$rc: $out"; FAILURES=$((FAILURES+1));;
+esac
+# Deferred data tools refuse local records (top copy above is the
+# target here; inside, the same refusal fires on the local DIR).
+expect_rc 1 "snapshot refuses local" bash "$ROOT/tools/subhurd-snapshot" lk1
+expect_rc 1 "config refuses local" bash "$ROOT/tools/subhurd-config" lk1 quota=100
+expect_rc 1 "rename refuses local" bash "$ROOT/tools/subhurd-rename" lk1 lk1x
+expect_rc 1 "export refuses local" bash "$ROOT/tools/subhurd-export" lk1 "$T/lk1.tar"
+expect_rc 1 "diff refuses local" bash "$ROOT/tools/subhurd-diff" lk1
+expect_rc 1 "apply refuses local" bash "$ROOT/tools/subhurd-apply" lk1 "$T/lk1.tar"
+expect_rc 1 "clone refuses local source" bash "$ROOT/tools/subhurd-clone" lk1 lk1c
+# gc inside a parent refuses (merged top sweeps would be wrong-registry).
+expect_rc 1 "gc refuses inside parent" env SUBHURD_ID_FILE=$T/idfile.d/subhurd-id bash "$ROOT/tools/subhurd-gc"
+LSLOT=$(awk '/^slot /{print $2}' "$LCFG" 2>/dev/null)
+# Inside del removes the local record + private slot + private
+# upper (regression: REG_BASE was dirname-twice = top $BASE, so
+# the private upper/slot leaked and a re-add reused the stale
+# upper with the old slot's interfaces/IP).
+out=$(SUBHURD_ID_FILE=$T/idfile.d/subhurd-id bash "$ROOT/tools/subhurd-del" lk1 2>&1); rc=$?
+if [ $rc -eq 0 ] && [ ! -e "$SUBHURD_BASE/local/par/lk1" ] \
+   && [ ! -e "$SUBHURD_BASE/local/par/upper-store/upper/lk1" ] \
+   && [ ! -d "$SUBHURD_BASE/local/par/.slots/$LSLOT" ]; then
+  echo "ok: inside del removes local record, upper and slot"
+else
+  echo "FAIL: inside del rc=$rc: $out"; FAILURES=$((FAILURES+1))
+fi
+rm -rf "$SUBHURD_BASE/lk1"
 
 if [ $FAILURES -ne 0 ]; then
   echo "FAIL ($FAILURES failures)"

@@ -27,12 +27,16 @@ HURDKIT_DIR ?= $(HOME)/src/hurdkit-4
 HURD ?= $(HURDKIT_DIR)/3p/hurd
 HOSTCC ?= cc
 
-# Specialized Hurd boot binary (patch 0001).  Built out of tree
-# from a copy of $(HURD) with the patch applied, so the pinned
-# checkout is never modified.  The result is a Hurd ELF binary that
-# runs inside the VM; subhurd-boot invokes $BASE/bin/boot.  Patch
-# 0001 (--file-root + libdiskfs forwarding) is the live overlay
-# path; see patches/README.
+# Specialized Hurd boot binary (patches 0001 + 0003 + 0004).  Built
+# out of tree from a copy of $(HURD) with the patches applied, so
+# the pinned checkout is never modified.  The result is a Hurd ELF
+# binary that runs inside the VM; subhurd-boot invokes $BASE/bin/boot.
+# Patch 0001 (--file-root + libdiskfs forwarding) is the live overlay
+# path; patch 0003 (namespace-port handoff, env-optional) lets
+# subhurd-top sample without ssh; patch 0004 forwards
+# interrupt_operation through the namespace forwarder so the outer
+# proc's relay watchdog can cancel wedged inner RPCs; see
+# patches/README.
 BOOT_BUILD ?= $(CURDIR)/build/hurd-boot
 BOOT_STAMP ?= $(BOOT_BUILD)/.boot-built
 BOOT ?= $(BOOT_BUILD)/boot/boot
@@ -43,12 +47,12 @@ HFLAGS = -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
 
 STOREINC = -I$(HURD)/libstore
 LIBDIR = $(PREFIX)/lib
-TOOLS = tcpsplice subhurd-gate subhurd-init subhurd-overlay-mount
+TOOLS = tcpsplice subhurd-gate subhurd-init subhurd-overlay-mount subhurd-proc-list
 TOOL_BINS = $(addprefix build/,$(TOOLS))
 SCRIPTS = subhurd-add subhurd-del subhurd-list subhurd-boot subhurd-diff \
 	  subhurd-export subhurd-apply \
 	  subhurd-net-setup subhurd-teardown subhurd-stop subhurd-start \
-	  subhurd-restart subhurd-status subhurd-logs subhurd-console \
+	  subhurd-restart subhurd-status subhurd-top subhurd-logs subhurd-console \
 	  subhurd-snapshot subhurd-clone subhurd-rename subhurd-config \
 	  subhurd-gc subhurd-claim-slot
 GEN_HDR = gen/run_hook.h
@@ -85,6 +89,9 @@ build/%.o: src/%.c $(INIT_HDRS) $(GATE_HDRS) $(GEN_HDR) | build
 build/subhurd-overlay-mount: src/subhurd-overlay-mount.c | build
 	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lfshelp -lhurduser -lmachuser
 
+build/subhurd-proc-list: src/subhurd-proc-list.c | build
+	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lps -lhurduser -lmachuser
+
 # subhurd-init talks to the exec server and the kernel directly
 # (exec_exec/task_create for the fresh-task /hurd/startup start), so it
 # links the Hurd user libraries; the host test build (test-init) is
@@ -113,16 +120,20 @@ bootstrap: $(BOOTSTRAP_IMG)
 
 # Build the specialized `boot` out of tree from a patched copy of
 # $(HURD).  The pinned checkout is read-only and is only ever copied.
-# The live path needs 0001 (--file-root + libdiskfs forwarding).
+# The live path needs 0001 (--file-root + libdiskfs forwarding),
+# 0003 (namespace-port handoff for subhurd-top), and 0004 (forward
+# interrupt_operation for the proc relay watchdog).
 # The separate build dir (BOOT_BUILD) is the
 # user-directed pattern from hurdkit-4 (clean configure, no stale
 # generated headers from a shared tree).
 boot: $(BOOT_STAMP)
 
-$(BOOT_STAMP): $(HURD)/configure.ac patches/0001-boot-file-root-libdiskfs.patch
+$(BOOT_STAMP): $(HURD)/configure.ac patches/0001-boot-file-root-libdiskfs.patch patches/0003-boot-proc-ns-handoff.patch patches/0004-boot-forward-interrupt.patch
 	rm -rf $(BOOT_BUILD)
 	cp -a $(HURD) $(BOOT_BUILD)
 	cd $(BOOT_BUILD) && patch -p1 < $(CURDIR)/patches/0001-boot-file-root-libdiskfs.patch
+	cd $(BOOT_BUILD) && patch -p1 < $(CURDIR)/patches/0003-boot-proc-ns-handoff.patch
+	cd $(BOOT_BUILD) && patch -p1 < $(CURDIR)/patches/0004-boot-forward-interrupt.patch
 	cd $(BOOT_BUILD) && autoreconf -i
 	cd $(BOOT_BUILD) && PATH="$(PREFIX)/bin:$$PATH" ./configure \
 	  --host=x86_64-gnu --build="$$(./config.guess)" \

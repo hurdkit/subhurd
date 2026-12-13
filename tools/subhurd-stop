@@ -30,7 +30,22 @@ subhurd_valid_name "$NAME" || { echo "subhurd-stop: bad NAME: $NAME" >&2; exit 2
 case "$NAME" in
   eph-*) echo "subhurd-stop: $NAME is ephemeral (gate-owned); stop the gate session instead" >&2; exit 1 ;;
 esac
+# Resolve NAME in the caller's registry: inside a parent, a
+# parent-local record wins (see subhurd-del); at the top level a
+# local=1 record is refused (manage inside its parent).
+TOOLBIN=$BASE/bin
+REG_BASE=$BASE
+REG_STORE=$STORE
 DIR=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+if [ -n "$LDIR" ]; then
+  DIR=$LDIR
+  REG_BASE=$(dirname "$LDIR")
+  REG_STORE=$REG_BASE/upper-store
+elif [ -f "$DIR/config" ] && subhurd_is_local "$DIR"; then
+  echo "subhurd-stop: $NAME is parent-local; manage it inside its parent" >&2
+  exit 1
+fi
 
 [ -d "$DIR" ] || { echo "subhurd-stop: no such subhurd $NAME" >&2; exit 1; }
 [ -f "$DIR/config" ] || { echo "subhurd-stop: $NAME has no config (incomplete create?); run subhurd-del $NAME to clean up" >&2; exit 1; }
@@ -38,10 +53,16 @@ DIR=$BASE/$NAME
 # Stopping a recorded parent strands running children (their
 # lower root and mux fabric go away with it).  Stop the children
 # first; a stopped child keeps its reservation and restarts fine.
+# Same registry rule as subhurd-del (plus private children of a
+# top-level parent).
 CHILDREN=
-for cd in "$BASE"/*/; do
+for cd in "$REG_BASE"/*/; do
   [ -f "$cd/config" ] || continue
   [ "$(awk '/^parent /{print $2}' "$cd/config" 2>/dev/null)" = "$NAME" ] && CHILDREN="$CHILDREN ${cd%/}"
+done
+for cd in "$REG_BASE/local/$NAME"/*/; do
+  [ -f "$cd/config" ] || continue
+  CHILDREN="$CHILDREN ${cd%/}"
 done
 CHILDREN=${CHILDREN# }
 # Only refuse when a child is actually live (boot pid); a child
@@ -74,7 +95,9 @@ fi
 
 # Shared stop order via subhurd-teardown --keep-upper: processes and
 # the overlay mount go away, $DIR/config/slot/upper are preserved.
-"$BASE/bin/subhurd-teardown" "$NAME" --keep-upper
+SUBHURD_BASE=$REG_BASE SUBHURD_UPPER_STORE=$REG_STORE \
+  SUBHURD_OVERLAY_MNT=$REG_BASE/mnt \
+  "$TOOLBIN/subhurd-teardown" "$NAME" --keep-upper
 
 # Record the stop so subhurd-list/status report `stopped` rather
 # than guessing from pidfiles (a leftover stale pidfile after a

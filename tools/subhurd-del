@@ -29,16 +29,42 @@ NAME=${1:-}
 [ $# -eq 1 ] || { usage >&2; exit 2; }
 # NAME becomes rm -rf paths under $BASE/$STORE: refuse traversal.
 subhurd_valid_name "$NAME" || { echo "subhurd-del: bad NAME: $NAME" >&2; exit 2; }
+# Resolve NAME: inside a parent, a parent-local record wins over
+# the merged-view top record of the same name (they are different
+# subhurds; the local one is the one this namespace manages).
+# At the top level, a local=1 record is refused (its citizens
+# live in the parent namespace; manage it inside the parent).
+TOOLBIN=$BASE/bin
+REG_BASE=$BASE
+REG_STORE=$STORE
 DIR=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+if [ -n "$LDIR" ]; then
+  DIR=$LDIR
+  REG_BASE=$(dirname "$LDIR")
+  REG_STORE=$REG_BASE/upper-store
+elif [ -f "$DIR/config" ] && subhurd_is_local "$DIR"; then
+  echo "subhurd-del: $NAME is parent-local; manage it inside its parent" >&2
+  exit 1
+fi
 
 [ -d "$DIR" ] || { echo "subhurd-del: no such subhurd $NAME" >&2; exit 1; }
 # A recorded parent with children must not be deleted out from
 # under them: the children's lower root (this overlay) and mux
 # fabric vanish with it.  Delete (or stop) the children first.
+# Children are checked in the SAME registry the target lives in
+# (full-B children at top; private children in the local
+# registry), plus -- for a top-level parent -- its private
+# children under $BASE/local/<name>/, whose lower/mux vanish
+# with it exactly the same way.
 CHILDREN=
-for cd in "$BASE"/*/; do
+for cd in "$REG_BASE"/*/; do
   [ -f "$cd/config" ] || continue
   [ "$(awk '/^parent /{print $2}' "$cd/config" 2>/dev/null)" = "$NAME" ] && CHILDREN="$CHILDREN ${cd%/}"
+done
+for cd in "$REG_BASE/local/$NAME"/*/; do
+  [ -f "$cd/config" ] || continue
+  CHILDREN="$CHILDREN ${cd%/}"
 done
 # Trim the leading space for the message; empty means no children.
 CHILDREN=${CHILDREN# }
@@ -50,8 +76,12 @@ SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
 
 # Shared stop order (splice argv reap, splice/boot pidfiles,
 # goaway, overlay pidfile, argv reap): see subhurd-teardown.  This
-# script then owns the delete-only steps below.
-"$BASE/bin/subhurd-teardown" "$NAME"
+# script then owns the delete-only steps below.  Teardown runs
+# against the target's registry (env switch); tool lookup stays
+# on the caller's deployed copies.
+SUBHURD_BASE=$REG_BASE SUBHURD_UPPER_STORE=$REG_STORE \
+  SUBHURD_OVERLAY_MNT=$REG_BASE/mnt \
+  "$TOOLBIN/subhurd-teardown" "$NAME"
 
 sleep 1
 # Plain rm -rf first; an upper/<NAME>/proc translator node left by
@@ -65,8 +95,8 @@ rm -rf "$DIR" 2>/dev/null
 # Ephemeral and persistent deletes both remove this subhurd's upper
 # (the successor to root.delta) and its work dir.  NEVER rm the
 # whole store from one delete (segments, other subhurds).
-rm -rf "$STORE/upper/$NAME" "$STORE/work/$NAME" 2>/dev/null
-{ [ -e "$STORE/upper/$NAME" ] || [ -e "$STORE/work/$NAME" ]; } \
-  && echo "subhurd-del: warning: residue remains in $STORE/{upper,work}/$NAME; 'subhurd-gc' will retry" >&2 || true
-[ -n "${SLOT:-}" ] && rmdir "$BASE/.slots/$SLOT" 2>/dev/null || true
+rm -rf "$REG_STORE/upper/$NAME" "$REG_STORE/work/$NAME" 2>/dev/null
+{ [ -e "$REG_STORE/upper/$NAME" ] || [ -e "$REG_STORE/work/$NAME" ]; } \
+  && echo "subhurd-del: warning: residue remains in $REG_STORE/{upper,work}/$NAME; 'subhurd-gc' will retry" >&2 || true
+[ -n "${SLOT:-}" ] && rmdir "$REG_BASE/.slots/$SLOT" 2>/dev/null || true
 echo "subhurd $NAME deleted"

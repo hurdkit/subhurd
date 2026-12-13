@@ -1,0 +1,231 @@
+#!/bin/bash
+# subhurd-top NAME [-n N] [--interval S]: per-subhurd resource use,
+# sampled from the TOP level via the proc relay.
+#
+# Why top-side: the subhurd's tasks are citizens of its own proc
+# server, invisible to top-level ps//proc (boot pid 2511 reads
+# "No applicable processes" top-side).  Stock proc already relays
+# task2proc for subprocess-namespace tasks to their home proc
+# server; the sibling subhurd-proc-list helper resolves the
+# boot task that way, contexts libps on the returned handle,
+# and enumerates the subhurd namespace natively.
+#
+# Live path (--ns, patch 0003): when boot was started with
+# SUBHURD_PROC_NS_SOCK set, it hands a COPY_SEND of its
+# task_notification_port over $DIR/pids/proc-ns.sock; the helper
+# contexts libps on that right directly -- zero ssh, and it works
+# when the subhurd's sshd is down (the degraded-autopsy case
+# splice-ssh sampling cannot serve).  Attempt order: ns socket
+# (socket-existence gated) -> task2proc anchor (same-namespace
+# only; its "success" can be a top-census false positive, hence
+# ns first) -> splice ssh.
+#
+# Fallback (helper missing or both top paths unresolvable): ONE
+# bounded splice ssh running `ps -F hurd-long` inside
+# (banner-probe-first, foreground only -- no background dispatch
+# inside the target, which wedges Hurd shells).
+# Ephemeral (eph-*) names are refused: gate sessions are swept
+# (same rule as subhurd-add --parent refusing eph parents).
+set -u
+_lib="$(dirname "$0")/subhurd-lib.sh"
+[ -f "$_lib" ] || _lib="$(dirname "$0")/../lib/subhurd-lib.sh"
+. "$_lib"
+unset _lib
+
+usage () {
+  cat <<'EOF'
+usage: subhurd-top NAME [-n N] [--interval S]
+Sample NAME's task/CPU/RSS table from the top level (proc relay
+and namespace socket via subhurd-proc-list; falls back to one
+bounded ssh inside when neither top path resolves).
+Exits 0 when sampled, 1 when no such subhurd or sshd down on the
+fallback path, 2 on usage errors.
+EOF
+}
+
+NAME=${1:-}
+N=1
+INTERVAL=2
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -n) [ $# -ge 2 ] || { usage >&2; exit 2; }; N=$2; shift 2 ;;
+    --interval) [ $# -ge 2 ] || { usage >&2; exit 2; }; INTERVAL=$2; shift 2 ;;
+    -n*) N=${1#-n}; shift ;;
+    --interval=*) INTERVAL=${1#--interval=}; shift ;;
+    -*) usage >&2; exit 2 ;;
+    *)
+      case "$1" in
+        "$NAME") shift ;;
+        *) usage >&2; exit 2 ;;
+      esac ;;
+  esac
+done
+[ -n "$NAME" ] || { usage >&2; exit 2; }
+case "$N" in ''|*[!0-9]*) usage >&2; exit 2 ;; esac
+case "$INTERVAL" in ''|*[!0-9]*) usage >&2; exit 2 ;; esac
+[ "$N" -ge 1 ] 2>/dev/null || { usage >&2; exit 2; }
+# Cap rounds and interval: absurd values overflow bash arithmetic
+# (rounds wrap negative) or fault guest `sleep`; bounds are
+# generous monitoring limits, not functional limits.
+[ "$N" -le 100000 ] 2>/dev/null || { usage >&2; exit 2; }
+[ "$INTERVAL" -le 3600 ] 2>/dev/null || { usage >&2; exit 2; }
+subhurd_valid_name "$NAME" || { echo "subhurd-top: bad NAME: $NAME" >&2; exit 2; }
+case "$NAME" in
+  eph-*) echo "subhurd-top: $NAME is ephemeral (gate sessions are swept; sample persistent subhurds only)" >&2; exit 2 ;;
+esac
+
+DIR=$BASE/$NAME
+# Resolve local-first INSIDE before existence checks (the merged
+# top record may be absent inside; the local one is authoritative).
+LDIR=$(subhurd_find_local "$NAME")
+[ -n "$LDIR" ] && DIR=$LDIR
+[ -d "$DIR" ] || { echo "subhurd-top: no such subhurd $NAME" >&2; exit 1; }
+[ -f "$DIR/config" ] || { echo "subhurd-top: $NAME has no config (incomplete create?)" >&2; exit 1; }
+# Parent-local records: refuse at the top level (their namespace
+# is the parent's; the ns-socket/anchor paths here context the
+# TOP proc server and would sample the wrong census -- the same
+# false-positive class the latch below guards).  Inside their
+# parent a local record resolves via the private registry and
+# samples normally (boot is a fellow namespace citizen there;
+# the ns socket path works verbatim, its DIR just lives under
+# $BASE/local/<parent>/).
+if [ -z "$LDIR" ] && subhurd_is_local "$DIR"; then
+  echo "subhurd-top: $NAME is parent-local; sample it from inside its parent" >&2
+  exit 1
+fi
+
+SLOT=$(awk '/^slot /{print $2}' "$DIR/config")
+IP=$(awk '/^ip /{print $2}' "$DIR/config")
+PORT=$(awk '/^port /{print $2}' "$DIR/config")
+MODE=$(awk '/^mode /{print $2}' "$DIR/config")
+BOOT_PID=$(cat "$DIR/pids/boot" 2>/dev/null)
+case "$BOOT_PID" in ''|*[!0-9]*) BOOT_PID=0 ;; esac
+
+# Resolve the helper once (deployed layout, then checkout build).
+HELPER=""
+for c in "$(dirname "$0")/subhurd-proc-list" "$BASE/bin/subhurd-proc-list" "$(dirname "$0")/../build/subhurd-proc-list"; do
+  [ -x "$c" ] && { HELPER=$c; break; }
+done
+
+have_top_ps () {
+  # Relay path available iff the helper exists and the boot
+  # anchor looks live.  kill -0 alone is NOT proof (a
+  # namespace-created boot pid answers kill -0 while unknown
+  # to the top proc server -- pid2task ESRCHs -- verified):
+  # the helper proves enumeration by printing rows, and
+  # sample_once falls through to splice-ssh on its failure.
+  [ -n "$HELPER" ] || return 1
+  [ "$BOOT_PID" -gt 1 ] 2>/dev/null || return 1
+  kill -0 "$BOOT_PID" 2>/dev/null || return 1
+}
+
+sample_topsides () {
+  # Helper enumerates the subhurd namespace via the relayed
+  # anchor handle and prints stock hurd-long rows.  Timeout
+  # bounds a wedged relay (stock relays have no RPC timeout;
+  # see stuff/missing.md Cross-namespace proc relays item).
+  [ -n "$HELPER" ] || return 1
+  timeout 10 "$HELPER" "$BOOT_PID" 2>/dev/null
+}
+
+NS_SOCK=$DIR/pids/proc-ns.sock
+sample_ns () {
+  # Namespace-socket path (patch 0003): helper connects to boot's
+  # listener, receives the namespace send right, and contexts
+  # libps on it.  Gated on socket existence -- never on the boot
+  # pidfile (kill -0 lies for namespace citizens, and a garbage
+  # pidfile must not block a live socket).  Timeout bounds a
+  # wedged inner proc (cross-namespace relays have no RPC
+  # timeout; stuff/missing.md).  Exit 0 iff >=1 row printed
+  # (the helper's own contract); caller keys the latch on rc.
+  [ -n "$HELPER" ] || return 1
+  [ -S "$NS_SOCK" ] || return 1
+  timeout 10 "$HELPER" --ns "$NS_SOCK" 2>/dev/null
+}
+
+# Initial latch: ns first, then the top relay, else ssh.  The
+# pid-form "success" is a false positive whenever it fires: stock
+# proc's getallpids ignores its caller handle and enumerates the
+# TOP namespace, so a top-known boot pid yields a plausible-looking
+# top census, not the subhurd's (verified live: helper pid-form on
+# a fresh soak3 boot printed top-level init/gnumach rows, rc 0).
+# The ns-socket right is the only handle that selects the subhurd
+# namespace, so it must win whenever its socket exists; the relay
+# remains the fallback for boots started without the socket (old
+# binary or long path), where its row-presence grep (below) is
+# the guard.  Socket existence is also its own gate, so a
+# garbage/dead boot pidfile never blocks it.  Exception: a stopped
+# subhurd's stale socket (pre-teardown-fix boots) must not be
+# probed -- the stopped marker means no boot is listening.
+if [ -S "$NS_SOCK" ] && [ ! -f "$DIR/stopped" ]; then GVIA=ns; elif have_top_ps; then GVIA=top; else GVIA=ssh; fi
+
+header () { # via-label: the round header, printed only on success
+  printf 'subhurd-top %s slot %s ip %s mode %s (via %s, round %s/%s)\n' \
+    "$NAME" "${SLOT:-?}" "${IP:-?}" "${MODE:-unknown}" "$1" "$2" "$N"
+}
+
+sample_once () {
+  local round=$1
+  local out
+  # Headers print only after the serving path succeeds, so a
+  # fallback round never claims (via ns) for ssh rows.
+  if [ "$GVIA" = ns ]; then
+    # Namespace-socket enumeration (patch 0003).  Success is
+    # helper rc 0 (>=1 formatted row); namespace-local pids
+    # never contain the top-level boot pid, so no pid grep.
+    out=$(sample_ns) || out=""
+    if [ -n "$out" ]; then
+      header ns "$round"
+      printf '%s\n' "$out"
+      return 0
+    fi
+    # Socket stale (boot died) or wedged: fall through to the
+    # relay path in this same round, then ssh.  Never fail here.
+    GVIA=top
+  fi
+  if [ "$GVIA" = top ]; then
+    # Relay enumeration via the helper (boots without a socket).
+    # Row-presence of the boot pid is the guard against the
+    # top-census false positive described at the latch.
+    out=$(sample_topsides) || out=""
+    if [ "$BOOT_PID" -gt 1 ] 2>/dev/null && printf '%s\n' "$out" | grep -q "^[[:space:]]*$BOOT_PID[[:space:]]"; then
+      header top "$round"
+      printf '%s\n' "$out"
+      return 0
+    fi
+    GVIA=ssh
+  fi
+  if [ "$GVIA" = ssh ]; then
+    # Splice-ssh fallback (stock Hurd): banner probe first
+    # (status semantics), then one bounded foreground ssh.
+    # Header prints only after the probe succeeds, matching the
+    # ns/top branches (no header on a failed round).
+    # Missing/empty port (corrupt config) skips banner+ssh.
+    if [ -z "$PORT" ]; then
+      echo "subhurd-top: no splice port for $NAME (see subhurd-status)" >&2
+      return 1
+    fi
+    if ! subhurd_banner_ok 127.0.0.1 "$PORT"; then
+      echo "subhurd-top: sshd down (see subhurd-status)" >&2
+      return 1
+    fi
+    header ssh-fallback "$round"
+    timeout 15 ssh -i "${SUBHURD_PARENT_KEY:-$BASE/parent.key}" -p "$PORT" \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1 \
+      'timeout 10 ps -F hurd-long' 2>&1
+  fi
+}
+
+# Ctrl-C exits promptly, but an in-flight bounded ssh/helper
+# child is NOT killed (it is read-only and times out in <=15s);
+# no process-group kill (Hurd setsid wedges documented).
+trap 'exit 130' INT TERM
+round=1
+while [ "$round" -le "$N" ]; do
+  sample_once "$round" || exit 1
+  round=$((round + 1))
+  [ "$round" -le "$N" ] && sleep "$INTERVAL"
+done
+exit 0

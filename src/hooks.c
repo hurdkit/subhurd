@@ -343,10 +343,11 @@ ensure_pfinet_hook (void)
      and EBUSY the dual-interface replacement (the pre-full-B
      upgrade bug this replaces).  The span start is the hook's first
      line text; the span end is the anchor.  Anything outside the
-     span is preserved verbatim.  Depth-1 only: a depth-2 child
-     would need its own parent mux on a second fabric, which this
-     hook does not provide. */
-  static const char marker[] = "subhurd-init hook: parent mux";
+     span is preserved verbatim.  The mux lines inside the span
+     are gated on /etc/subhurd-parent-mux (written by
+     subhurd-boot for mux-host boots only), so one hook text
+     serves every depth. */
+  static const char marker[] = "subhurd-init hook retry: start pfinet as a child-proc citizen, mux gated";
   static const char span_start[] =
     "# subhurd-init hook: start pfinet as a child-proc citizen";
   FILE *u;

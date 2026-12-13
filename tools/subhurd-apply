@@ -59,10 +59,13 @@ case "$NAME" in
   eph-*) echo "subhurd-apply: $NAME is ephemeral (gate-owned)" >&2; exit 1 ;;
 esac
 DIR=$BASE/$NAME
+LDIR=$(subhurd_find_local "$NAME")
+[ -n "$LDIR" ] && DIR=$LDIR
 UPPER=$STORE/upper/$NAME
 
 [ -d "$DIR" ] || { echo "subhurd-apply: no such subhurd $NAME" >&2; exit 1; }
 [ -f "$DIR/config" ] || { echo "subhurd-apply: $NAME has no config" >&2; exit 1; }
+subhurd_refuse_local "subhurd-apply" "$DIR" || exit 1
 
 # Refuse a live boot: writing the upper behind a mounted overlay
 # is the undefined-behavior case overlayfs documents.

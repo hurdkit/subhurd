@@ -56,7 +56,10 @@ if [ -n "$STAMP" ]; then
   [ -d "$SRCUPPER" ] || { echo "subhurd-clone: no snapshot $SRCNAME:$STAMP (see 'subhurd-snapshot --list $SRCNAME')" >&2; exit 1; }
 else
   SRCDIR=$BASE/$SRCNAME
+  LDIR=$(subhurd_find_local "$SRCNAME")
+  [ -n "$LDIR" ] && SRCDIR=$LDIR
   [ -d "$SRCDIR" ] || { echo "subhurd-clone: no such subhurd $SRCNAME" >&2; exit 1; }
+  subhurd_refuse_local "subhurd-clone" "$SRCDIR" || exit 1
   if [ -f "$SRCDIR/pids/boot" ] && kill -0 "$(cat "$SRCDIR/pids/boot" 2>/dev/null)" 2>/dev/null; then
     echo "subhurd-clone: $SRCNAME is running; stop it first (subhurd-stop $SRCNAME)" >&2
     exit 1

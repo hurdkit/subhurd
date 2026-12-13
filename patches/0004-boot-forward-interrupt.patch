@@ -1,0 +1,23 @@
+--- a/boot/boot.c
++++ b/boot/boot.c
+@@ -226,10 +226,19 @@ boot_demuxer (mach_msg_header_t *inp,
+   mig_reply_setup (inp, outp);
+ 
+   if (inp->msgh_local_port == task_notification_port
+       && MACH_PORT_VALID (new_task_notification)
+-      && 24000 <= inp->msgh_id && inp->msgh_id < 24100)
++      && ((24000 <= inp->msgh_id && inp->msgh_id < 24100)
++          /* interrupt_operation (33000): the outer proc's relay
++             watchdog sends this to the namespace port to cancel a
++             wedged relay RPC in the inner proc.  Without forwarding
++             it the demuxer falls through, returns FALSE, and the
++             interrupt is silently dropped -- the watchdog would
++             never reach the inner server.  The forwarded message
++             lands on the inner proc's generic port object, whose
++             libports demuxer dispatches ports_S_interrupt_operation. */
++          || inp->msgh_id == 33000))
+     {
+       /* This is a message of the Process subsystem.  We relay this to
+          allow the "outer" proc servers to communicate with the "inner"
+          one.  */
+       mig_reply_header_t *reply = (mig_reply_header_t *) outp;

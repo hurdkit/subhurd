@@ -1,0 +1,222 @@
+--- a/boot/boot.c
++++ b/boot/boot.c
+@@ -39,6 +39,13 @@
+ #include <hurd/ihash.h>
+ #include <sys/reboot.h>
+ #include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <hurd/fd.h>
++#include <hurd/socket.h>
+ #include <version.h>
+ 
+ #include "default_pager_U.h"
+@@ -413,6 +420,169 @@
+   return 0;
+ }
+ 
++static void * proc_ns_thread (void *arg);
++
++/* Namespace-port handoff thread (subhurd): hand a COPY_SEND right to
++   task_notification_port to a top-level helper over a local socket, so
++   subhurd-top can enumerate the subhurd namespace without ssh -- the
++   degraded-autopsy case (inner sshd down, boot+proc alive).  The
++   socket path comes from the environment (SUBHURD_PROC_NS_SOCK,
++   exported by subhurd-boot); unset/empty means no listener and boot
++   behaves exactly as stock.  Every failure here is non-fatal,
++   including permission failure: sampling is a diagnostic, never a
++   boot dependency, so errors log to stderr (the subhurd
++   console.log) and the thread exits.  The right is a full
++   Process-RPC capability into the inner proc server -- the caller
++   is trusted by path permissions ($BASE/<name>/pids 0700), the
++   same trust as the splice ssh key; if the directory cannot be
++   tightened to 0700 the listener does not start (fail closed).
++   Sends are non-blocking with a short timeout so one stuck client
++   cannot wedge the accept loop for later helpers. */
++static void *
++proc_ns_thread (void *arg)
++{
++  char *path = arg;		/* owned copy (see spawn site) */
++  struct sockaddr_un addr;
++  int lfd, afd;
++
++  pthread_setname_np (pthread_self (), "procns");
++
++  /* task_notification_port is RECEIVE-only (allocate_pseudo_ports
++     creates no send right); COPY_SEND needs one.  Same pattern as
++     pseudo_privileged_host_port there. */
++  error_t err = mach_port_insert_right (mach_task_self (),
++					task_notification_port,
++					task_notification_port,
++					MACH_MSG_TYPE_MAKE_SEND);
++  if (err)
++    {
++      error (0, err, "proc-ns: MAKE_SEND on task_notification_port");
++      free (path);
++      return NULL;
++    }
++
++  if (strlen (path) >= sizeof addr.sun_path)
++    {
++      error (0, 0, "proc-ns: socket path too long: %s", path);
++      free (path);
++      return NULL;
++    }
++
++  /* Tighten the socket directory before bind, fail closed: the
++     socket file mode is umask-dependent, so the directory is the
++     protection.  subhurd-boot does the same before exec; this
++     covers hand-run boots and pre-existing loose directories. */
++  {
++    char *dir = strdup (path);
++    char *slash = dir ? strrchr (dir, '/') : NULL;
++    int ok = 0;
++    if (slash && slash != dir)
++      {
++	*slash = '\0';
++	ok = (chmod (dir, 0700) == 0);
++	if (!ok)
++	  error (0, errno, "proc-ns: chmod %s (listener disabled)", dir);
++      }
++    free (dir);
++    if (!ok)
++      {
++	free (path);
++	return NULL;
++      }
++  }
++
++  lfd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (lfd < 0)
++    {
++      error (0, errno, "proc-ns: socket");
++      free (path);
++      return NULL;
++    }
++
++  /* Do not unlink blindly: if a previous boot still owns this path,
++     unlinking orphans its listener while it keeps running.  Bind
++     failure (EADDRINUSE) is non-fatal -- log and disable sampling
++     rather than steal a live boot's endpoint. */
++  memset (&addr, 0, sizeof addr);
++  addr.sun_family = AF_UNIX;
++  strcpy (addr.sun_path, path);
++  /* SUN_LEN, not sizeof addr: glibc validates the address length
++     against strlen(sun_path) and rejects the full struct with
++     EADDRINUSE when padding bytes follow the string (measured:
++     every bind under a longer base path failed this way while
++     short paths passed by luck of zeroed padding). */
++  if (bind (lfd, (struct sockaddr *) &addr, SUN_LEN (&addr)) < 0)
++    {
++      if (errno == EADDRINUSE)
++	{
++	  /* Stale file from a crashed boot, or a live predecessor.
++	     A stale file has no listener: connecting refuses.  Probe
++	     once; only unlink when nothing answers. */
++	  int probe = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	  int live = 0;
++	  if (probe >= 0)
++	    {
++	      live = (connect (probe, (struct sockaddr *) &addr,
++			       SUN_LEN (&addr)) == 0);
++	      close (probe);
++	    }
++	  if (!live && unlink (path) == 0
++	      && bind (lfd, (struct sockaddr *) &addr, SUN_LEN (&addr)) == 0)
++	    goto bound;
++	  error (0, EADDRINUSE, "proc-ns: %s in use (listener disabled)",
++		 path);
++	}
++      else
++	error (0, errno, "proc-ns: bind %s", path);
++      close (lfd);
++      free (path);
++      return NULL;
++    }
++ bound:
++  if (listen (lfd, 4) < 0)
++    {
++      error (0, errno, "proc-ns: listen %s", path);
++      close (lfd);
++      unlink (path);
++      free (path);
++      return NULL;
++    }
++  free (path);
++
++  for (;;)
++    {
++      mach_port_t ports[1] = { task_notification_port };
++      static const char tag[] = "SUBHURD-PROC-NS";
++      vm_size_t amount = 0;
++      struct timeval tv = { 2, 0 };
++
++      afd = accept4 (lfd, NULL, NULL, SOCK_CLOEXEC);
++      if (afd < 0)
++	{
++	  if (errno == EINTR)
++	    continue;
++	  error (0, errno, "proc-ns: accept");
++	  break;
++	}
++      /* Bound the send: a client that never recvs must not hold
++	 the loop.  MSG_DONTWAIT first (fail fast on a full pipe);
++	 the timeout covers waits inside pflocal. */
++      setsockopt (afd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
++      err = HURD_DPORT_USE (afd,
++	({
++	  __socket_send (port, MACH_PORT_NULL, MSG_DONTWAIT, tag,
++			 sizeof tag, ports, MACH_MSG_TYPE_COPY_SEND, 1,
++			 NULL, 0, &amount);
++	}));
++      if (err)
++	error (0, err, "proc-ns: socket_send");
++      close (afd);
++    }
++
++  close (lfd);
++  return NULL;
++}
++
+ static error_t
+ allocate_pseudo_ports (void)
+ {
+@@ -642,6 +807,35 @@
+                                       MACH_MSG_TYPE_MAKE_SEND);
+       if (err)
+         error (1, err, "proc_make_task_namespace");
++
++      /* Hand the namespace port to top-level helpers (see
++	 proc_ns_thread).  Optional by environment: unset means
++	 stock behavior, no listener.  The thread owns a copy of
++	 the path (envp lifetime is process-long today, but do not
++	 couple the thread to it). */
++      {
++	const char *ns_path = getenv ("SUBHURD_PROC_NS_SOCK");
++	if (ns_path && *ns_path)
++	  {
++	    char *ns_copy = strdup (ns_path);
++	    pthread_t ns_thread;
++	    int terr;
++	    if (!ns_copy)
++	      {
++		error (0, ENOMEM, "proc-ns: strdup socket path");
++		ns_copy = NULL;
++	      }
++	    terr = ns_copy ? pthread_create (&ns_thread, NULL,
++					     proc_ns_thread, ns_copy) : ENOMEM;
++	    if (terr)
++	      {
++		error (0, terr, "proc-ns: pthread_create");
++		free (ns_copy);
++	      }
++	    else if (pthread_detach (ns_thread) != 0)
++	      error (0, errno, "proc-ns: pthread_detach");
++	  }
++      }
+ 
+       /* Create an empty task that the subhurds can freely frobnicate.  */
+       err = task_create (mach_task_self (), 0, &pseudo_kernel);

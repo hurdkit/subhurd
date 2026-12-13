@@ -37,7 +37,20 @@ esac
 [ -n "$NAME" ] || { usage >&2; exit 2; }
 [ $# -eq 1 ] || { usage >&2; exit 2; }
 subhurd_valid_name "$NAME" || { echo "subhurd-status: bad NAME: $NAME" >&2; exit 2; }
+# Resolve NAME local-first inside a parent (see subhurd-del).
+# At the top level a local=1 record is still REPORTED (read-only
+# census is harmless and useful), but its boot pidfile names a
+# namespace citizen kill -0 cannot judge -- the probe section
+# below reads it as down with a pointer instead of guessing.
 DIR=$BASE/$NAME
+IS_LOCAL=
+LDIR=$(subhurd_find_local "$NAME")
+if [ -n "$LDIR" ]; then
+  DIR=$LDIR
+  IS_LOCAL=1
+elif [ -f "$DIR/config" ] && subhurd_is_local "$DIR"; then
+  IS_LOCAL=top
+fi
 
 [ -d "$DIR" ] || { echo "subhurd-status: no such subhurd $NAME" >&2; exit 1; }
 [ -f "$DIR/config" ] || { echo "subhurd-status: $NAME has no config (incomplete create?)" >&2; exit 1; }
@@ -49,6 +62,10 @@ MODE=$(awk '/^mode /{print $2}' "$DIR/config")
 PARENT_REC=$(awk '/^parent /{print $2}' "$DIR/config")
 DEPTH=$(awk '/^depth /{print $2}' "$DIR/config")
 case "$DEPTH" in ''|*[!0-9]*) DEPTH=0 ;; esac
+QUOTA=$(awk '/^quota /{print $2}' "$DIR/config")
+case "$QUOTA" in ''|*[!0-9]*) QUOTA=0 ;; esac
+CREATED=$(awk '/^created /{print $2}' "$DIR/config")
+case "$CREATED" in ''|*[!0-9]*) CREATED=0 ;; esac
 # Nested children (depth>=1) live behind the parent mux: the top
 # level cannot route to their IP directly, so the banner probe
 # goes over the recorded splice port (their relay chain back to
@@ -58,16 +75,17 @@ if [ "$DEPTH" -ge 1 ] || { [ -n "$PARENT_REC" ] && [ "$PARENT_REC" != top ]; }; 
   IS_NESTED=1
 fi
 
-pid_state () { # pidfile: echo live/dead/none
+pid_state () { # pidfile: echo live/dead/none (over lib's rule)
   if [ -f "$1" ]; then
-    p=$(cat "$1" 2>/dev/null)
-    case "$p" in
-      ''|*[!0-9]*) echo dead ;;
-      *) if [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null; then echo live; else echo dead; fi ;;
-    esac
+    if subhurd_pid_live "$1"; then echo live; else echo dead; fi
   else
     echo none
   fi
+}
+pid_num () { # pidfile: validated pid or '-'
+  local n
+  n=$(cat "$1" 2>/dev/null)
+  case "$n" in ''|*[!0-9]*) echo - ;; *) echo "$n" ;; esac
 }
 BOOT_STATE=$(pid_state "$DIR/pids/boot")
 SPLICE_STATE=$(pid_state "$DIR/pids/splice")
@@ -79,15 +97,27 @@ OVERLAY_STATE=$(pid_state "$DIR/pids/overlay")
 # the uniform top-fabric probe covers all depths.  The parent-ssh
 # probe is kept for nested children as a belt (a missing key or
 # broken chain reads down, never a false running).
+# Parent-local children (IS_LOCAL=1) answer DIRECTLY on their
+# private fabric IP from inside the parent -- no splice exists.
+# A top-level view of a local record (IS_LOCAL=top) cannot probe
+# at all (fabric unroutable here, pidfile judged by kill -0 in
+# the parent namespace): report down with the manage-inside hint
+# rather than a false stale/degraded guess.
 SSHD=down
-if [ "$BOOT_STATE" = live ] && [ -n "${IP:-}" ]; then
-  if [ -n "$PORT" ] && timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+if [ "$IS_LOCAL" = top ]; then
+  SSHD=down
+elif [ "$BOOT_STATE" = live ] && [ -n "${IP:-}" ]; then
+  if [ "$IS_LOCAL" = 1 ]; then
+    subhurd_banner_ok "$IP" 22 && SSHD=up
+  elif [ -n "$PORT" ] && subhurd_banner_ok 127.0.0.1 "$PORT"; then
     SSHD=up
-  elif timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+  elif subhurd_banner_ok "$IP" 22; then
     SSHD=up
   elif [ -n "$IS_NESTED" ]; then
     PARENT_KEY=${SUBHURD_PARENT_KEY:-$BASE/parent.key}
     PARENT_PORT=$(awk '/^port /{print $2}' "$BASE/$PARENT_REC/config" 2>/dev/null)
+    # Inner probe runs on the parent over ssh (timeout 5/read 3):
+    # it cannot use subhurd_banner_ok (different host/shell), kept inline.
     if [ -n "$PARENT_PORT" ] && [ -r "$PARENT_KEY" ]; then
       if timeout 15 ssh -i "$PARENT_KEY" -p "$PARENT_PORT" \
           -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -99,7 +129,9 @@ if [ "$BOOT_STATE" = live ] && [ -n "${IP:-}" ]; then
   fi
 fi
 
-if [ "$BOOT_STATE" != live ]; then
+if [ "$IS_LOCAL" = top ]; then
+  STATE=stale
+elif [ "$BOOT_STATE" != live ]; then
   if [ -f "$DIR/stopped" ]; then
     STATE=stopped
   else
@@ -112,24 +144,42 @@ else
 fi
 
 KIB=0
-if [ -d "$STORE/upper/$NAME" ]; then
-  KIB=$(du -sk "$STORE/upper/$NAME" 2>/dev/null | cut -f1)
+UPPER_DIR=$STORE/upper/$NAME
+[ "$IS_LOCAL" = 1 ] && UPPER_DIR=$DIR/../../upper-store/upper/$NAME
+if [ -d "$UPPER_DIR" ]; then
+  # Bounded (-k: TERM alone cannot interrupt a du stuck in a
+  # translator relay read; KILL after 2s more guarantees return).
+  KIB=$(timeout -s KILL 5 du -sk "$UPPER_DIR" 2>/dev/null | cut -f1)
   [ -n "$KIB" ] || KIB=0
 fi
 
 printf 'name %s\n' "$NAME"
 printf 'state %s\n' "$STATE"
 printf 'mode %s\n' "${MODE:-unknown}"
+[ "$IS_LOCAL" = 1 ] && printf 'local 1 (parent-local under %s)\n' "$PARENT_REC"
+[ "$IS_LOCAL" = top ] && printf 'local 1 (parent-local; manage inside %s)\n' "$PARENT_REC"
 printf 'slot %s ip %s port %s\n' "${SLOT:-?}" "${IP:-?}" "${PORT:-?}"
 if [ -n "$IS_NESTED" ]; then
   printf 'parent %s depth %s (nested; ssh -p %s localhost)\n' "$PARENT_REC" "$DEPTH" "${PORT:-?}"
 fi
 printf 'boot %s splice %s overlay %s sshd %s\n' "$BOOT_STATE" "$SPLICE_STATE" "$OVERLAY_STATE" "$SSHD"
 printf 'upper-kib %s\n' "$KIB"
+printf 'quota-kib %s\n' "$QUOTA"
+printf 'pids boot %s splice %s overlay %s\n' \
+  "$(pid_num "$DIR/pids/boot")" "$(pid_num "$DIR/pids/splice")" "$(pid_num "$DIR/pids/overlay")"
+if [ "$CREATED" -gt 0 ] 2>/dev/null; then
+  printf 'age-s %s\n' "$(( $(date +%s) - CREATED ))"
+fi
+# Host context (status-only): load averages + memory totals, read
+# once. Per-subhurd CPU/RSS needs subhurd-top (proc relay / splice).
+HOSTLOAD=$(tr '\n' ' ' < /proc/loadavg 2>/dev/null)
+[ -n "$HOSTLOAD" ] && printf 'hostload %s\n' "$HOSTLOAD"
 if [ -f "$DIR/stopped" ]; then
   printf 'stopped-at %s\n' "$(awk '/^stopped /{print $2}' "$DIR/stopped")"
 fi
-if [ "$STATE" = stale ]; then
+if [ "$IS_LOCAL" = top ]; then
+  echo "hint: $NAME is parent-local; check it from inside $PARENT_REC (ssh -p <parent port>)" >&2
+elif [ "$STATE" = stale ]; then
   echo "hint: restart with 'subhurd-add $NAME' (slot reclaimed automatically) or remove with 'subhurd-del $NAME'" >&2
 elif [ "$STATE" = stopped ]; then
   echo "hint: restart with 'subhurd-start $NAME'" >&2
