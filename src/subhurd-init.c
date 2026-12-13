@@ -175,17 +175,39 @@ main (int argc, char **argv)
 			  MACH_PORT_RIGHT_SEND, 1);
       console ("subhurd-init: overlay root installed as crdir/cwdir\n");
       /* Seal evidence: `..' from the sealed root must resolve to
-	 the root itself, never escape to the top-level parent. */
+	 the root itself, never escape to the top-level parent.  A
+	 failed check is FATAL: booting on past an escape would run
+	 the whole subhurd with the top-level root reachable as its
+	 parent, silently voiding the isolation the seal exists for
+	 (masks and identity would still write through the overlay,
+	 but `..' traversal and any absolute-parent lookups would
+	 leak).  Fail closed: no boot is better than an unsealed one. */
       {
 	struct stat st_root, st_parent;
 	if (stat ("/", &st_root) == 0 && stat ("/..", &st_parent) == 0)
-	  console ("subhurd-init: seal check: / ino=%llu, /.. ino=%llu (%s)\n",
-		   (unsigned long long) st_root.st_ino,
-		   (unsigned long long) st_parent.st_ino,
-		   st_root.st_ino == st_parent.st_ino ? "same, sealed"
-						     : "DIFFERENT, ESCAPE");
+	  {
+	    /* Compare st_dev as well as st_ino: inode numbers are
+	       per-filesystem, so an escape to a parent on another
+	       device with a coincidentally equal inode (both roots
+	       are commonly inode 2) would otherwise read sealed. */
+	    if (st_root.st_ino != st_parent.st_ino
+		|| st_root.st_dev != st_parent.st_dev)
+	      {
+		console ("subhurd-init: seal check: / ino=%llu, /.. ino=%llu"
+			 " DIFFERENT, ESCAPE; refusing to boot unsealed\n",
+			 (unsigned long long) st_root.st_ino,
+			 (unsigned long long) st_parent.st_ino);
+		exit (1);
+	      }
+	    console ("subhurd-init: seal check: / ino=%llu, /.. same, sealed\n",
+		     (unsigned long long) st_root.st_ino);
+	  }
 	else
-	  console ("subhurd-init: seal check stat: %s\n", strerror (errno));
+	  {
+	    console ("subhurd-init: seal check stat: %s; refusing to boot\n",
+		     strerror (errno));
+	    exit (1);
+	  }
       }
     }
 #endif

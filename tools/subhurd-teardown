@@ -78,12 +78,10 @@ MOUNT=$MNT_ROOT/$NAME
 TERM_GRACE_STEPS=10
 GOAWAY_TIMEOUT=10
 
-# pidfile_pid FILE: print validated pid (>1) or nothing.
+# pidfile_pid FILE: print validated pid (>1) or nothing.  Delegates
+# to the lib's subhurd_pid_num so the validation rule lives once.
 pidfile_pid () {
-  [ -f "$1" ] || return 0
-  _pid=$(cat "$1" 2>/dev/null)
-  case "$_pid" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$_pid" -gt 1 ] && echo "$_pid"
+  subhurd_pid_num "$1"
 }
 
 # pid_alive PID: 0 iff PID exists.  kill -0 is the liveness test
@@ -146,6 +144,28 @@ splice_targets () {
   unset _port _ip _rport _line _pid _cmd
 }
 
+# boot_targets MOUNT: print pids whose argv is this subhurd's boot
+# (stdin: scan lines).  subhurd-boot execs boot with
+# --file-root="$MOUNT" as its first argv token after $BINDIR/boot, so
+# the mount path IS a stable per-name token (the earlier claim that
+# boot argv was unstable conflated the generated boot-script path,
+# which sits later in argv, with the whole argv).  Anchored at argv0
+# like the relay pattern, for the same watcher-cmdline reason.
+boot_targets () {
+  _mount=$1
+  while IFS= read -r _line; do
+    _pid=${_line%% *}
+    case "$_pid" in ''|*[!0-9]*) continue ;; esac
+    [ "$_pid" -gt 1 ] || continue
+    _cmd=${_line#* }
+    case "$_cmd" in
+      *"/boot --file-root=$_mount "*|"/boot --file-root=$_mount"*)
+        echo "$_pid" ;;
+    esac
+  done
+  unset _mount _line _pid _cmd
+}
+
 # Collect targets.  Splices: pidfile plus argv scan (the pidfile
 # can be stale: an earlier add whose splice died and was restarted
 # by hand still listens on the recorded port).  Boots: pidfile
@@ -164,6 +184,7 @@ BOOT_PID=$(pidfile_pid "$DIR/pids/boot")
 OVERLAY_PID=$(pidfile_pid "$DIR/pids/overlay")
 
 SCAN=$(scan_procs)
+BOOT_PIDS=$(printf '%s\n' "$SCAN" | boot_targets "$MOUNT")
 if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
   _found=$(printf '%s\n' "$SCAN" | splice_targets "$PORT" "$IP" "$RPORT")
   for _p in $_found; do
@@ -184,21 +205,49 @@ SPLICE_PIDS=${SPLICE_PIDS# }
 # survivors.  Order vs the old script is unchanged in effect (both
 # dead before goaway) but the waits overlap instead of stacking.
 # Liveness is polled on the TARGET pids only (fast, no rescans).
-for _p in $SPLICE_PIDS $BOOT_PID; do
+# Boot targets: argv-verified set when the scan found it; the
+# pidfile alone only when the scan came up empty (total scan
+# failure still needs the backstop -- a missed boot otherwise
+# boots on over a deleted upper in delete semantics).
+BOOT_TARGETS=$BOOT_PIDS
+[ -n "$BOOT_TARGETS" ] || BOOT_TARGETS=$BOOT_PID
+for _p in $SPLICE_PIDS $BOOT_TARGETS; do
   [ -n "$_p" ] && pid_alive "$_p" && kill -TERM "$_p" 2>/dev/null || true
 done
 for _i in $(seq 1 "$TERM_GRACE_STEPS"); do
   _any=
-  for _p in $SPLICE_PIDS $BOOT_PID; do
+  for _p in $SPLICE_PIDS $BOOT_TARGETS; do
     [ -n "$_p" ] && pid_alive "$_p" && _any=1
   done
   [ -z "$_any" ] && break
   sleep 0.5
 done
-for _p in $SPLICE_PIDS $BOOT_PID; do
-  [ -n "$_p" ] && pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true
+# KILL only pids that still carry a target argv (pid-reuse guard):
+# after up to 5s of grace a pidfile pid may have been recycled by
+# an unrelated process, so every KILL below revalidates argv on a
+# fresh scan.  Boot joins splices under the same rule via its
+# --file-root=$MOUNT token (boot_targets); the pidfile boot pid is
+# KILLed only when the rescan finds NO boot argv at all (total
+# scan failure backstop, the TERM fallback above) -- a recycled
+# pidfile number with a live argv-verified boot elsewhere cannot
+# be hit, and a recycled number with no boot found is the same
+# documented residual the TERM fallback already accepts.
+_killset=
+if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
+  _killset=$(scan_procs | splice_targets "$PORT" "$IP" "$RPORT")
+fi
+for _p in $_killset; do
+  pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true
 done
-unset _p _i _any
+_bootkill=$(scan_procs | boot_targets "$MOUNT")
+if [ -n "$_bootkill" ]; then
+  for _p in $_bootkill; do
+    pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true
+  done
+elif [ -n "$BOOT_PID" ]; then
+  pid_alive "$BOOT_PID" && kill -KILL "$BOOT_PID" 2>/dev/null || true
+fi
+unset _p _i _any _killset _bootkill
 
 # Restart-path splice coverage: add starts the replacement splice
 # immediately after teardown returns, and tcpsplice's bind retry
@@ -224,9 +273,16 @@ if [ -n "${PORT:-}" ] && [ -n "${IP:-}" ]; then
   done
   if [ -n "$_any" ]; then
     sleep 2
-    for _p in $_rescan; do
+    # Revalidate by argv before KILL (same pid-reuse guard as the
+    # main splice set): a rescan pid from 2s ago may have exited
+    # and been recycled.  Killing the fresh splice set only still
+    # guarantees no live splice survives return, without ever
+    # signalling an unrelated recycled pid.
+    _killset=$(scan_procs | splice_targets "$PORT" "$IP" "$RPORT")
+    for _p in $_killset; do
       case " $SPLICE_PIDS " in *" $_p "*) ;; *) pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true ;; esac
     done
+    unset _killset
   fi
   unset _rescan _any
 fi
@@ -250,7 +306,7 @@ rm -f "$DIR/pids/proc-ns.sock" 2>/dev/null || true
 # caller's residue handling / gc, never fatal here.
 goaway_mount () {
   [ -d "$MOUNT" ] || return 0
-  timeout "$GOAWAY_TIMEOUT" settrans -g "$MOUNT" 2>/dev/null || true
+  timeout "$GOAWAY_TIMEOUT" settrans -g "$MOUNT" 2>/dev/null
 }
 
 # Overlay: TERM pidfile+argv survivors under the same one-grace
@@ -260,26 +316,59 @@ goaway_mount () {
 # a fresh scan catches an overlay started after our scan (concurrent
 # add racing this teardown) only via the pidfile term below -- the
 # caller owns that race (restart path re-checks liveness anyway).
-for _p in $OVERLAY_PID $OVERLAY_PIDS; do
+OVERLAY_TARGETS=$OVERLAY_PIDS
+[ -n "$OVERLAY_TARGETS" ] || OVERLAY_TARGETS=$OVERLAY_PID
+for _p in $OVERLAY_TARGETS; do
   [ -n "$_p" ] && pid_alive "$_p" && kill -TERM "$_p" 2>/dev/null || true
 done
 for _i in $(seq 1 "$TERM_GRACE_STEPS"); do
   _any=
-  for _p in $OVERLAY_PID $OVERLAY_PIDS; do
+  for _p in $OVERLAY_TARGETS; do
     [ -n "$_p" ] && pid_alive "$_p" && _any=1
   done
   [ -z "$_any" ] && break
   sleep 0.5
 done
-for _p in $OVERLAY_PID $OVERLAY_PIDS; do
-  [ -n "$_p" ] && pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true
+# KILL with the same pid-reuse guard as splices: re-scan and kill
+# only pids still carrying this NAME's overlay argv.  The pidfile
+# pid (usually 0/unreadable) has no stable identity to revalidate
+# against, so it is included only when the rescan confirms it.
+_killset=$(scan_procs | awk -v n="$NAME" \
+  'index($0, "/overlayfs --lowerdir=/ --upperdir-under=upper/" n " --workdir-under=work/" n) && $1 ~ /^[0-9]+$/ && $1+0 > 1 {print $1}')
+for _p in $_killset; do
+  pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null || true
 done
-unset _p _i _any
+unset _p _i _any _killset
 
 # Holders clear once the overlay dies (goaway-after-overlay-dead
 # measured rc 0 instant); give it its bounded chance, then stop --
-# rm residue is the caller's / gc's documented job.
-goaway_mount
+# rm residue is the caller's / gc's documented job.  TWO attempts:
+# the first can still race a holder draining its last RPC after
+# the kill (single-shot EBUSY is instant, so a second attempt
+# after a short settle costs ~0 when refused and retries the one
+# case that matters: holders clearing just after attempt one).
+if ! goaway_mount; then
+  sleep 1
+  goaway_mount
+fi
+# Mount still active: a holder survived every kill above.  The
+# mountpoint DIRECTORY always exists (launcher mkdir), so test
+# for an active translator record (showtrans, the same probe
+# gc/apply use), not mere existence.  Exit
+# nonzero so callers that rm the upper (del, gate ephemeral drop)
+# see the failure instead of deleting under a live mount; the
+# residue itself is gc's documented job and --keep-upper callers
+# (add/stop restart paths) re-check liveness on their side.
+_st=$(timeout 5 showtrans "$MOUNT" 2>/dev/null); _st_rc=$?
+# Empty record + rc 0 = inactive.  A timeout (124) means the probe
+# itself wedged on a live-but-stuck translator: count it active,
+# never inactive (an empty capture here is ambiguous, not none).
+if [ "$_st_rc" -eq 124 ] || [ -n "$_st" ]; then
+  echo "subhurd-teardown: $NAME mount still active after goaway" >&2
+  exit 1
+fi
+unset _st _st_rc
+exit 0
 
 # --keep-upper is accepted for call-site readability (restart vs
 # delete intent); preservation itself is the caller's concern --

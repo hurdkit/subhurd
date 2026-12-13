@@ -82,10 +82,10 @@ pid_state () { # pidfile: echo live/dead/none (over lib's rule)
     echo none
   fi
 }
-pid_num () { # pidfile: validated pid or '-'
+pid_num () { # pidfile: validated pid or '-' (lib rule, display form)
   local n
-  n=$(cat "$1" 2>/dev/null)
-  case "$n" in ''|*[!0-9]*) echo - ;; *) echo "$n" ;; esac
+  n=$(subhurd_pid_num "$1")
+  [ -n "$n" ] && echo "$n" || echo -
 }
 BOOT_STATE=$(pid_state "$DIR/pids/boot")
 SPLICE_STATE=$(pid_state "$DIR/pids/splice")

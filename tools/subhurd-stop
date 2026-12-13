@@ -65,13 +65,21 @@ for cd in "$REG_BASE/local/$NAME"/*/; do
   CHILDREN="$CHILDREN ${cd%/}"
 done
 CHILDREN=${CHILDREN# }
-# Only refuse when a child is actually live (boot pid); a child
-# that is already stopped/stale does not block the parent stop.
+# Only refuse when a child is actually live; a child that is
+# already stopped/stale does not block the parent stop.  Check
+# boot AND splice pids: boot-only missed a child whose boot died
+# but whose splice still forwards into the parent mux (stopping
+# the parent then strands a live splice pointing at a dead lower
+# root).  Same pid validation as the already-stopped test below.
 LIVE_CHILDREN=
 for _cd in $CHILDREN; do
-  if [ -f "$_cd/pids/boot" ] && kill -0 "$(cat "$_cd/pids/boot" 2>/dev/null)" 2>/dev/null; then
-    LIVE_CHILDREN="$LIVE_CHILDREN ${_cd##*/}"
-  fi
+  for _pf in boot splice; do
+    if subhurd_pid_live "$_cd/pids/$_pf"; then
+      LIVE_CHILDREN="$LIVE_CHILDREN ${_cd##*/}"
+      break
+    fi
+  done
+  unset _pf
 done
 unset _cd
 if [ -n "$LIVE_CHILDREN" ]; then
@@ -83,10 +91,7 @@ fi
 # matching subhurd-add's already-running report.
 live=
 for pf in boot splice; do
-  if [ -f "$DIR/pids/$pf" ]; then
-    p=$(cat "$DIR/pids/$pf" 2>/dev/null)
-    case "$p" in ''|*[!0-9]*) ;; *) [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null && live=1 ;; esac
-  fi
+  subhurd_pid_live "$DIR/pids/$pf" && live=1
 done
 if [ -z "$live" ]; then
   echo "$NAME already stopped"
@@ -95,9 +100,15 @@ fi
 
 # Shared stop order via subhurd-teardown --keep-upper: processes and
 # the overlay mount go away, $DIR/config/slot/upper are preserved.
-SUBHURD_BASE=$REG_BASE SUBHURD_UPPER_STORE=$REG_STORE \
+# A failed teardown (mount still active) must not be recorded as
+# stopped: the marker would report stopped over a live subhurd.
+# del/gc keep their own residue handling; stop fails loudly here.
+if ! SUBHURD_BASE=$REG_BASE SUBHURD_UPPER_STORE=$REG_STORE \
   SUBHURD_OVERLAY_MNT=$REG_BASE/mnt \
-  "$TOOLBIN/subhurd-teardown" "$NAME" --keep-upper
+  "$TOOLBIN/subhurd-teardown" "$NAME" --keep-upper; then
+  echo "subhurd-stop: teardown of $NAME failed (mount still active?); not marking stopped" >&2
+  exit 1
+fi
 
 # Record the stop so subhurd-list/status report `stopped` rather
 # than guessing from pidfiles (a leftover stale pidfile after a

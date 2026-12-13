@@ -287,8 +287,14 @@ if [ -d "$DIR" ]; then
   # persistent identity, not a delete).  Tool lookup via TOOLBIN
   # (merged deployed copy in local mode); teardown's own $BASE
   # is the registry switched by the env below.
-  SUBHURD_BASE=$BASE SUBHURD_UPPER_STORE=$STORE SUBHURD_OVERLAY_MNT=$MNT_ROOT \
-    "$TOOLBIN/subhurd-teardown" "$NAME" --keep-upper
+  # Under set -e a failed teardown (mount still active) aborts the
+  # restart here: booting a second kernel over a live stale mount
+  # is exactly the corruption this reclaim exists to prevent.
+  if ! SUBHURD_BASE=$BASE SUBHURD_UPPER_STORE=$STORE SUBHURD_OVERLAY_MNT=$MNT_ROOT \
+    "$TOOLBIN/subhurd-teardown" "$NAME" --keep-upper; then
+    echo "subhurd-add: teardown of previous $NAME failed (mount still active?); not restarting over it" >&2
+    exit 1
+  fi
   # Slot hygiene: a guest reboot can leave .slots/<n> missing or
   # stale.  Re-claim the recorded slot (mkdir is idempotent here:
   # if another live subhurd owns it, fail loudly instead of

@@ -332,6 +332,15 @@ grep -q 'TERM_GRACE_STEPS=10' "$ROOT/tools/subhurd-teardown" \
   && echo "ok: teardown shared TERM grace" || { echo "FAIL: teardown shared grace missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'GOAWAY_TIMEOUT=10' "$ROOT/tools/subhurd-teardown" \
   && echo "ok: teardown bounded goaway" || { echo "FAIL: teardown goaway bound missing"; FAILURES=$((FAILURES+1)); }
+# Boot argv reap (--file-root=$MOUNT is boot's first argv token) and
+# nonzero exit when the mount survives both goaways (add/stop/gate
+# must learn a live mount instead of deleting under it).
+grep -q 'boot_targets' "$ROOT/tools/subhurd-teardown" \
+  && grep -q -- '--file-root=$_mount' "$ROOT/tools/subhurd-teardown" \
+  && echo "ok: teardown boot argv reap" || { echo "FAIL: teardown boot argv missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'subhurd_pid_num' "$ROOT/lib/subhurd-lib.sh" \
+  && grep -q 'subhurd_pid_live' "$ROOT/tools/subhurd-stop" \
+  && echo "ok: shared pid validation in lib/stop" || { echo "FAIL: shared pid validation missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'pids/splice' "$ROOT/tools/subhurd-claim-slot" \
   && echo "ok: claim-slot splice guard" || { echo "FAIL: claim-slot splice guard missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'subhurd_banner_ok 127\.0\.0\.1' "$ROOT/tools/subhurd-status" \

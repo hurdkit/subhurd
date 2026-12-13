@@ -69,6 +69,17 @@ subhurd_pid_live () {
   [ "$_sl_p" -gt 1 ] 2>/dev/null && kill -0 "$_sl_p" 2>/dev/null
 }
 
+# subhurd_pid_num PIDFILE: print the validated pid (>1) or nothing.
+# Same validation as subhurd_pid_live (garbage/empty/0/missing print
+# nothing); tools that need the number itself (teardown targets,
+# status display) share the one rule instead of re-validating.
+subhurd_pid_num () {
+  [ -f "$1" ] || return 0
+  _sn_p=$(cat "$1" 2>/dev/null)
+  case "$_sn_p" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_sn_p" -gt 1 ] 2>/dev/null && echo "$_sn_p"
+}
+
 # --- Parent-local (Option B) helpers ---------------------------------
 # Private-fabric third octet base: full-B depth fabrics occupy
 # 10.0.(2+depth) = 3..6 at cap 4 (add).  A parent's private subnet

@@ -156,6 +156,23 @@ which override these variables for nonstandard installations.
 - **Persistent subhurds:** `subhurd-add` claims a slot, records configuration
   under `$SUBHURD_BASE/<name>/`, starts a host-local forwarder, boots the
   subhurd, and waits for sshd.
+
+```mermaid
+sequenceDiagram
+    participant Add as subhurd-add/boot
+    participant Mnt as subhurd-overlay-mount
+    participant Init as subhurd-init pid 1
+    Add->>Mnt: seal upper store<br/>upper/NAME work/NAME
+    Mnt-->>Add: mount point ready
+    Add->>Init: exec boot --file-root=mnt/NAME<br/>bootstrap.img read-only<br/>boot-command starts pid 1
+    Init->>Init: capture exec server<br/>before CRDIR switch
+    Init->>Init: seal overlay port NULL parent<br/>install as CRDIR and CWDIR
+    Init->>Init: apply masks copy-up<br/>marker /etc/subhurd-id last<br/>crash leaves upper unmarked
+    Init->>Init: fresh-task exec<br/>/hurd/startup -f
+    Note over Init: top-level ext2fs alone<br/>interprets lower blocks
+```
+
+<!-- Seal before any write, marker last: ordering is the security boundary. -->
 - **Ephemeral access:** `subhurd-gate` accepts SSH connections and serves each
   one with a freshly prepared subhurd, using per-subhurd directory and slot
   state rather than a central registry.
@@ -182,77 +199,59 @@ flowchart TB
 
   subgraph Host["Top-level Hurd host"]
     subgraph Persistent["Persistent subhurds (examples)"]
-      PMgmt["subhurd-add / subhurd-list / subhurd-del"]
+      PMgmt["subhurd-add / list / del"]
 
-      subgraph P1["Subhurd 'demo'"]
-        P1State[("/var/lib/subhurds/demo/\nconfig, pids")]
+      subgraph P1["Subhurd demo"]
+        P1State[("demo config, slots, pids")]
         P1Delta[("upper/demo")]
-        P1Fwd["tcpsplice -l\n127.0.0.1:&lt;port A&gt;"]
-        P1Svc["Booted subhurd\n(services, e.g. sshd)"]
+        P1Fwd["tcpsplice localhost port"]
+        P1Svc["Booted subhurd sshd"]
       end
 
-      subgraph P2["Subhurd 'build'"]
-        P2State[("/var/lib/subhurds/build/\nconfig, pids")]
+      subgraph P2["Subhurd build"]
         P2Delta[("upper/build")]
-        P2Fwd["tcpsplice -l\n127.0.0.1:&lt;port B&gt;"]
-        P2Svc["Booted subhurd\n(services, e.g. sshd)"]
+        P2Fwd["tcpsplice localhost port"]
+        P2Svc["Booted subhurd sshd"]
       end
 
-      PMgmt -. manages .-> P1State
-      PMgmt -. manages .-> P2State
-      P1State --- P1Delta
-      P2State --- P2Delta
+      PMgmt --> P1State
       P1Fwd --> P1Svc
       P2Fwd --> P2Svc
     end
 
-    subgraph Ephemeral["Ephemeral gateway (per-connection sessions)"]
-      Gate["subhurd-gate\nlisten &lt;addr&gt;:&lt;port&gt;"]
+    subgraph Ephemeral["Ephemeral gateway"]
+      Gate["subhurd-gate listen addr port"]
 
-      subgraph E1["Session 1"]
-        E1Delta[("upper/eph-...")]
-        E1Bridge["tcpsplice (stdio bridge)"]
-        E1Svc["Ephemeral subhurd\n(services, e.g. sshd)"]
+      subgraph E1["Session"]
+        E1Delta[("upper/eph")]
+        E1Bridge["tcpsplice bridge"]
+        E1Svc["Ephemeral subhurd"]
       end
 
-      subgraph E2["Session 2"]
-        E2Delta[("upper/eph-...")]
-        E2Bridge["tcpsplice (stdio bridge)"]
-        E2Svc["Ephemeral subhurd\n(services, e.g. sshd)"]
-      end
-
-      Gate -. "claim/boot + bridge" .-> E1Bridge
-      Gate -. "claim/boot + bridge" .-> E2Bridge
+      Gate -->|"claim/boot bridge"| E1Bridge
       E1Bridge --> E1Svc
-      E2Bridge --> E2Svc
     end
 
-    Base[(Shared read-only base store/device)]
+    Base[("Shared live top-level root")]
 
-    subgraph Inspect["Change inspection (snapshot)"]
-      Diff["subhurd-diff"]
-      Out[("Modified/added files\n+ .deleted")]
+    subgraph Inspect["Change inspection"]
+      Diff["subhurd-diff upper"]
+      Out[("Modified plus deleted")]
       Diff --> Out
     end
   end
 
-  C1 -->|"ssh -p &lt;port A&gt; localhost"| P1Fwd
-  C2 -->|"ssh -p &lt;port B&gt; localhost"| P2Fwd
-  C3 -->|"ssh -p &lt;port&gt; &lt;addr&gt;"| Gate
-  C4 -->|"ssh -p &lt;port&gt; &lt;addr&gt;"| Gate
+  C1 -->|"ssh port localhost"| P1Fwd
+  C2 -->|"ssh port localhost"| P2Fwd
+  C3 -->|"ssh addr"| Gate
+  C4 -->|"ssh addr"| Gate
 
-  Base -->|clean blocks| P1Svc
-  P1Delta -->|dirty blocks/writes| P1Svc
-  Base -->|clean blocks| P2Svc
-  P2Delta -->|dirty blocks/writes| P2Svc
-  Base -->|clean blocks| E1Svc
-  E1Delta -->|dirty blocks/writes| E1Svc
-  Base -->|clean blocks| E2Svc
-  E2Delta -->|dirty blocks/writes| E2Svc
-
-  P1Delta -. "selected subhurd" .-> Diff
-  P2Delta -.-> Diff
-  E1Delta -.-> Diff
+  Base -->|"clean reads"| P1Svc
+  P1Delta -->|"copy-up writes"| P1Svc
+  Base -->|"clean reads"| P2Svc
+  P2Delta -->|"copy-up writes"| P2Svc
+  Base -->|"clean reads"| E1Svc
+  E1Delta -->|"copy-up writes"| E1Svc
 ```
 
 ## Repository layout
@@ -412,6 +411,15 @@ supported — use the upper for child-owned state and top-level
 writes for data the child should observe, or mask paths the child
 must not see at all (see [Masking](#masking-identity-and-extra-files)).
 
+```mermaid
+graph LR
+    Lower["Lower: live top-level root<br/>only ext2fs interpreting blocks"]
+    Upper["Upper: sealed store<br/>upper/NAME child-owned"]
+    Child["Child merged view<br/>after copy-up levels diverge<br/>no bidirectional writable sharing"]
+    Lower -->|"unwritten reads shared live<br/>top changes visible now"| Child
+    Child -->|"first write copies up<br/>file symlink device fifo<br/>translated record too"| Upper
+```
+
 ### Networking setup
 
 `subhurd-net-setup` prepares bridged subhurd networking via an Ethernet
@@ -461,6 +469,16 @@ subhurd-del NAME
   guest's own address on `eth0m/0`, where a subhurd would be
   unreachable (connections always land on the top level). Allocation
   in both `subhurd-add` and `subhurd-gate` skips it.
+
+```mermaid
+flowchart LR
+    S["Slot N claimed<br/>mkdir .slots/N atomic"] --> M["eth0m/N<br/>10.0.2.(N+10)<br/>splice 2200+N<br/>--ip/--port override on fabric"]
+    M --> X{"N = 5?"}
+    X -->|"would be 10.0.2.15<br/>top-level guest IP"| SKIP["Never allocated<br/>skipped in add and gate"]
+    X -->|otherwise| LIVE["Boots reachable<br/>stale reclaim on next add"]
+    classDef refused fill:#f8d7da,stroke:#842029,color:#58151c
+    class SKIP refused
+```
 - **Idempotence:** if a subhurd is already running, `subhurd-add` reports its
   SSH port; if it exists but is stopped, it is started without being recreated.
 - **Connection:** on success, `subhurd-add` prints an SSH command such as
@@ -590,6 +608,17 @@ subhurd-del NAME
   Lifecycle guards: `subhurd-del`/`subhurd-stop`/`subhurd-rename`
   refuse a recorded parent (stop only while a child is live),
   and `subhurd-config` refuses slot/ip edits on nested children.
+
+```mermaid
+graph LR
+    Top["Top level<br/>ssh -p child-port localhost"]
+    Parent["Parent subhurd<br/>mux eth0, gateway on parent mux<br/>fabric 10.0.(2+depth).x"]
+    Child["Nested child<br/>own upper and slot<br/>eth0 binds parent vdev<br/>ancestor down: unreachable<br/>from top even if healthy"]
+    Top -->|"top splice<br/>lands on relay"| Parent
+    Parent -->|"relay splice<br/>3200+slot per child"| Child
+```
+
+<!-- Reachability chains through each ancestor splice; depth to 4. -->
 - **Layering without nested boots:** upper-level composition from the
   top level, e.g.::
 
@@ -620,9 +649,28 @@ reached). Run it on the target Hurd system as root, in the foreground.
 By default it listens on `127.0.0.1:2222` and keeps a warm pool of parked
 subhurds ready to reduce connection latency.
 
-```sh
-# Default listen address and port
-subhurd-gate
+```mermaid
+sequenceDiagram
+    participant C as SSH client
+    participant G as subhurd-gate parent
+    participant H as Handler fork
+    participant P as Parked pool
+    participant E as Ephemeral subhurd
+    C->>G: connect
+    Note over G: admin gates first, no boot burned<br/>allowlist, rate limit, hello timeout 30s
+    G->>H: fork handler<br/>if gates pass
+    H->>P: claim parked by rename<br/>parked to busy, probe sshd
+    alt no parked subhurd, or claim fails
+        Note over H,E: cold path only: claim slot<br/>cap reached or no slot: refuse<br/>client retries, cold-boot one retry
+        H->>E: cold-boot on demand
+    end
+    H->>E: splice client to sshd<br/>one re-splice retry
+    E-->>C: session
+    Note over H,E: teardown on splice exit,<br/>client hangup, idle timeout 7200s,<br/>or boot death
+    Note over G,H: SIGTERM drains concurrently<br/>stop accepting, kill refill,<br/>wait for handlers, exit
+```
+
+<!-- Cheap gates refuse before any boot; warm claim hides boot latency. -->
 
 # Listen on a specific address and port
 subhurd-gate -a 192.168.2.100 -p 9000
@@ -768,6 +816,21 @@ subhurd-diff NAME [OUTDIR]
   and symlink-ancestor escapes are refused before anything is
   written. Snapshot the target afterwards (`subhurd-snapshot`)
   to record the applied state.
+
+```mermaid
+flowchart TD
+    U["Overlay upper<br/>upper/NAME"] --> D["Walk upper"]
+    D -->|"files dirs links"| OUT["modified tree<br/>at original paths"]
+    D -->|"chrdev 0:0 whiteouts"| DEL[".deleted manifest<br/>never copied"]
+    OUT --> EXP["subhurd-export<br/>tar faithful modes owners"]
+    EXP --> APPLY["subhurd-apply<br/>stopped upper only"]
+    APPLY -->|"tar: validated extract<br/>tree: used as-is"| V{"Validate every entry<br/>absolute, dotdot, wh files<br/>symlink escapes?"}
+    DEL -. "manifest input to apply" .-> APPLY
+    V -->|"any escape: refuse all<br/>before any write"| REFUSE["Refused<br/>nothing written"]
+    V -->|clean| WRITE["Replay merge<br/>deleted become whiteouts<br/>opaque seed .wh..wh..opq"]
+    classDef refused fill:#f8d7da,stroke:#842029,color:#58151c
+    class REFUSE refused
+```
 
 ### Low-level forwarding helper
 
