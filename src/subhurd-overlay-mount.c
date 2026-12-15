@@ -190,23 +190,58 @@ seed_whiteout (file_t upper, const char *relpath)
       char *next = strtok_r (NULL, "/", &save);
       if (!next)
 	{
-	  /* Final component: whiteout file.  FORCE skips the
-	     short-circuited-translator dispatch: without it, an
-	     overlayfs parent routes chrdev 0:0 through
-	     netfs_attempt_mkdev, which refuses the whiteout
-	     device number with EPERM (by design, like Linux
-	     mknod).  The forced passive record is the same
-	     record overlayfs itself installs for whiteouts. */
+	  /* Final component: whiteout file.  The plain (non-FORCE)
+	     install first: on a libdiskfs layer the chrdev shortcut
+	     sets the mode bits as well as the record, and the mode
+	     is what makes the inode stat as chrdev 0:0 -- without it
+	     the entry stats as a regular file, overlayfs classifies
+	     it PR_NONDIR instead of PR_WHITEOUT, and every merged
+	     lookup of the masked path answers with a regular file
+	     (observed live: nested children saw /var/lib/subhurds/mnt
+	     as an empty file, severing mount traversal at depth 2+).
+	     Through an overlayfs parent the shortcut instead routes
+	     chrdev 0:0 to netfs_attempt_mkdev, which refuses 0:0
+	     with EPERM (by design, like Linux mknod); retry with
+	     FS_TRANS_FORCE then, which skips the shortcut and lands
+	     the passive record on the real fs below (whose plain
+	     set_record then sets the mode).  The record itself is
+	     the same one overlayfs installs for its own whiteouts. */
 	  file_t f;
 	  err = mkfile_under (dir, comp, &f);
 	  if (!err)
 	    {
-	      err = file_set_translator (f, FS_TRANS_SET | FS_TRANS_FORCE,
-					 0, 0,
+	      /* Heal FORCE-era entries: a pre-fix upper may hold a
+		 regular file here (record set FORCE-only, mode bits
+		 never became chrdev).  Such an entry classifies as a
+		 plain file, not a whiteout, forever.  Detect it in
+		 the RAW upper (stat through the sealed store, before
+		 any overlay merge) and replace it raw: unlink +
+		 recreate, then fall through to the record install.
+		 A correct existing whiteout (chrdev 0:0) is kept. */
+	      io_statbuf_t st;
+	      if (io_stat (f, &st) == 0
+		  && !(S_ISCHR (st.st_mode) && st.st_rdev == 0))
+		{
+		  mach_port_deallocate (mach_task_self (), f);
+		  err = dir_unlink (dir, comp);
+		  if (!err)
+		    err = mkfile_under (dir, comp, &f);
+		}
+	    }
+	  if (!err)
+	    {
+	      err = file_set_translator (f, FS_TRANS_SET, 0, 0,
 					 (char *) whiteout_record,
 					 sizeof whiteout_record,
 					 MACH_PORT_NULL,
 					 MACH_MSG_TYPE_COPY_SEND);
+	      if (err == EPERM)
+		err = file_set_translator (f, FS_TRANS_SET | FS_TRANS_FORCE,
+					   0, 0,
+					   (char *) whiteout_record,
+					   sizeof whiteout_record,
+					   MACH_PORT_NULL,
+					   MACH_MSG_TYPE_COPY_SEND);
 	      mach_port_deallocate (mach_task_self (), f);
 	    }
 	}
@@ -402,26 +437,38 @@ main (int argc, char **argv)
   if (err)
     error (1, err, "open work/%s", name);
 
-  if (fresh_upper)
-    {
+  /* Seed (or heal) the mask whiteouts on EVERY mount start, not
+     only fresh uppers: seed_whiteout is idempotent (keeps a
+     correct existing whiteout, replaces a stale regular-file
+     entry raw), so reused persistent uppers shed pre-fix entries
+     on their next boot instead of staying broken forever. */
+  {
       /* Mask the store path and the mnt sibling in the merged view
 	 : the upper mirrors the merged tree, so seed at the
 	 merged paths.  The store default is
 	 /var/lib/subhurds/upper-store; strip the leading slash(es) and
 	 seed that relative path (and mnt's).  Custom stores outside /
-	 need their own masks -- seed the full relative path anyway. */
-      const char *rel_store = store_path;
-      while (*rel_store == '/')
-	rel_store++;
-      err = seed_whiteout (upper_dir, rel_store);
-      if (err)
-	error (1, err, "seed store whiteout %s", rel_store);
-      const char *rel_mnt = mnt_root;
-      while (*rel_mnt == '/')
-	rel_mnt++;
-      err = seed_whiteout (upper_dir, rel_mnt);
-      if (err)
-	error (1, err, "seed mnt whiteout %s", rel_mnt);
+	 need their own masks -- seed the full relative path anyway.
+	 Seeded at every depth: nested boots resolve sibling mounts
+	 from the TOP level (subhurd-boot/add run there with
+	 CRDIR=top), never through the child's own merged view, and
+	 parent-local registries live outside these paths, so the
+	 masks cost nested children nothing they legitimately use
+	 while keeping siblings' uppers (host keys included) hidden. */
+      {
+	const char *rel_store = store_path;
+	while (*rel_store == '/')
+	  rel_store++;
+	err = seed_whiteout (upper_dir, rel_store);
+	if (err)
+	  error (1, err, "seed store whiteout %s", rel_store);
+	const char *rel_mnt = mnt_root;
+	while (*rel_mnt == '/')
+	  rel_mnt++;
+	err = seed_whiteout (upper_dir, rel_mnt);
+	if (err)
+	  error (1, err, "seed mnt whiteout %s", rel_mnt);
+      }
       /* Hide top-level home directories: the merged view would
 	 otherwise expose every top-level user's home read-only
 	 through the lower.  The child recreates /home if it wants
@@ -516,24 +563,51 @@ main (int argc, char **argv)
      in subhurd-boot) whose pipe the shell reads to EOF.  A translator
      inheriting the write end (its stdout/stderr) would hold that
      pipe open forever and hang the caller before it ever execs boot.
-     Hand the translator /dev/null instead; its diagnostics are not
-     needed (mount failures surface synchronously via the startup
-     handshake error), and the mount outlives this launcher. */
+     stdin goes to /dev/null; stdout/stderr go to a per-subhurd log
+     file instead, because overlayfs reports a read-only mount there
+     (the writable self-test in prepare_writes) and /dev/null made a
+     mount that silently refuses writes undiagnosable: the marker
+     write in subhurd-boot then failed with a bare EROFS.  The log
+     lives with the other per-subhurd records so subhurd-logs finds
+     it; the mount outlives this launcher, so the file must be a
+     path, not our pipe.  A log open failure falls back to /dev/null
+     for that stream rather than failing the mount. */
   {
     int devnull = open ("/dev/null", O_RDWR);
     file_t dn_port = devnull >= 0 ? getdport (devnull) : MACH_PORT_NULL;
-    if (dn_port != MACH_PORT_NULL)
+    char *logpath = NULL;
+    int logfd = -1;
+    if (asprintf (&logpath, "%s/%s/overlay.log", base, name) >= 0)
       {
-	fds[STDIN_FILENO] = dn_port;
-	fds[STDOUT_FILENO] = dn_port;
-	fds[STDERR_FILENO] = dn_port;
+	char *logdir = NULL;
+	if (asprintf (&logdir, "%s/%s", base, name) >= 0)
+	  {
+	    mkdir_p (logdir);
+	    free (logdir);
+	  }
+	/* Truncate, not append: this code only runs on a fresh
+	   translator start (the live-mount reuse path returns
+	   earlier), so each boot's diagnostics start clean instead
+	   of growing the log without bound across restarts. */
+	logfd = open (logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
       }
-    else
+    free (logpath);
+    file_t log_port = logfd >= 0 ? getdport (logfd) : MACH_PORT_NULL;
+    fds[STDIN_FILENO] = dn_port;
+    fds[STDOUT_FILENO] = log_port != MACH_PORT_NULL ? log_port : dn_port;
+    fds[STDERR_FILENO] = log_port != MACH_PORT_NULL ? log_port : dn_port;
+    if (fds[STDIN_FILENO] == MACH_PORT_NULL
+	|| fds[STDOUT_FILENO] == MACH_PORT_NULL
+	|| fds[STDERR_FILENO] == MACH_PORT_NULL)
       {
 	fds[STDERR_FILENO] = getdport (STDERR_FILENO);
 	fds[STDIN_FILENO] = getdport (STDIN_FILENO);
 	fds[STDOUT_FILENO] = getdport (STDOUT_FILENO);
       }
+    if (logfd >= 0)
+      close (logfd);
+    if (devnull >= 0)
+      close (devnull);
   }
 
   err = fshelp_start_translator_long (open_mountpoint, &mc, (char *) overlay,

@@ -187,52 +187,106 @@ fi
 # path.  An existing live mount is reused as-is (idempotent restart:
 # persistent uppers keep their masks, host keys and state).
 # --quota forwards to the launcher as --upperdir-quota (KiB); the
-# work tree keeps its own small default there.
+# work tree keeps its own small default there.  The recorded
+# depth is read ONCE here (before the mount) and reused for the
+# parent-mux marker below, so the two decisions can never
+# disagree if the config is rewritten mid-boot.
 MOUNTARGS=
 [ -n "$QUOTA" ] && [ "$QUOTA" != 0 ] && MOUNTARGS="--quota=$QUOTA"
 [ -n "$LTIMEOUT" ] && [ "$LTIMEOUT" != 0 ] && MOUNTARGS="$MOUNTARGS --layer-timeout=$LTIMEOUT"
-if [ -n "$LOWERDIR" ]; then
-    MOUNT=$("$BINDIR/subhurd-overlay-mount" "$NAME" "--lowerdir=$LOWERDIR" $MOUNTARGS) || {
-        echo "subhurd-boot: overlay mount failed for $NAME (lower $LOWERDIR)" >&2
-        exit 1
-    }
-else
-    MOUNT=$("$BINDIR/subhurd-overlay-mount" "$NAME" $MOUNTARGS) || {
-        echo "subhurd-boot: overlay mount failed for $NAME" >&2
-        exit 1
-    }
-fi
-[ -n "$MOUNT" ] || MOUNT=$REGISTRY_MNT/$NAME
-
-# Parent-mux marker for the runsystem hook (see lib/runsystem.sh):
-# only a non-local boot at recorded depth <= 1 hosts nested
-# children on its own mux fabric and gets the marker.  LOCAL
-# records never qualify: their recorded depth is the parent's
-# depth plus one (lk1 under depth-0 pftest stores depth 1), so
-# depth alone cannot distinguish "host" from "grandchild" --
-# LOCAL separates them, and a local record is always a
-# grandchild itself, never a mux host, regardless of depth.
-# A missing depth field or a boot without a config record (smoke
-# fixtures, direct boot calls) defaults to depth 0 non-local,
-# matching the pre-marker behavior for top-level children.
-# Written into the upper through the mount BEFORE pid 1 boots, so
-# the hook's [ -f /etc/subhurd-parent-mux ] test sees it from the
-# first boot; stale markers are removed for non-hosts on every
-# boot, so a record first booted shallow then moved deeper heals.
 _boot_depth=$(awk '/^depth /{print $2}' "$REGISTRY_BASE/$NAME/config" 2>/dev/null)
 case "$_boot_depth" in
     ''|*[!0-9]*) _boot_depth=0 ;;
 esac
-if [ -z "$LOCAL" ] && [ "$_boot_depth" -le 1 ]; then
-    printf 'parent mux host (depth %s)\n' "$_boot_depth" > "$MOUNT/etc/subhurd-parent-mux" 2>/dev/null || {
-        echo "subhurd-boot: cannot write parent-mux marker into $NAME upper" >&2; exit 1; }
-else
-    # Loud on failure (except already-absent): a stale marker on a
-    # grandchild silently re-creates the wrong-device pfinet.
-    rm -f "$MOUNT/etc/subhurd-parent-mux" 2>/dev/null || {
-        [ -e "$MOUNT/etc/subhurd-parent-mux" ] && {
-            echo "subhurd-boot: cannot remove stale parent-mux marker from $NAME upper" >&2; exit 1; }
-    }
+
+_overlay_mount_once () {
+    # Start-or-reuse the overlay; sets MOUNT.  A translator that
+    # answered startup but mounted read-only (its mount self-test
+    # failed under load) still prints the mount path, so mount
+    # success here does NOT mean writable: the marker write below
+    # is the writability probe, and its EROFS in the reason log is
+    # what _overlay_ro_reason's grep keys on.
+    if [ -n "$LOWERDIR" ]; then
+        MOUNT=$("$BINDIR/subhurd-overlay-mount" "$NAME" "--lowerdir=$LOWERDIR" $MOUNTARGS) || {
+            echo "subhurd-boot: overlay mount failed for $NAME (lower $LOWERDIR)" >&2
+            return 1
+        }
+    else
+        MOUNT=$("$BINDIR/subhurd-overlay-mount" "$NAME" $MOUNTARGS) || {
+            echo "subhurd-boot: overlay mount failed for $NAME" >&2
+            return 1
+        }
+    fi
+    [ -n "$MOUNT" ] || MOUNT=$REGISTRY_MNT/$NAME
+}
+_overlay_ro_reason () {
+    # The read-only reason lands in the per-child overlay.log the
+    # launcher writes translator stderr to (subhurd-logs collects
+    # it too).  Best-effort only: absence proves nothing either way.
+    [ -f "$REGISTRY_BASE/$NAME/overlay.log" ] || return 0
+    grep -m1 "mounting read-only" "$REGISTRY_BASE/$NAME/overlay.log" 2>/dev/null || true
+}
+_overlay_marker_write () {
+    # Parent-mux marker for the runsystem hook (see
+    # lib/runsystem.sh): every non-local boot hosts nested children
+    # on its own mux fabric and gets the marker, at any recorded
+    # depth (the depth cap in subhurd-add bounds recursion).  Depth
+    # alone cannot distinguish "host" from parent-local grandchild
+    # -- lk1 under depth-0 pftest stores depth 1 -- so LOCAL
+    # separates them: a local record is always a grandchild itself,
+    # never a mux host, regardless of depth.  (An earlier depth<=1
+    # gate stranded depth-2 hosts without a mux, so prep for
+    # depth-3 children targeted a nonexistent /dev/eth0m/0 and
+    # wedged the parent.)
+    # A missing depth field or a boot without a config record
+    # (smoke fixtures, direct boot calls) defaults to depth 0
+    # non-local, matching the pre-marker behavior for top-level
+    # children.  Written into the upper through the mount BEFORE
+    # pid 1 boots, so the hook's [ -f /etc/subhurd-parent-mux ]
+    # test sees it from the first boot; stale markers are removed
+    # for non-hosts on every boot, so a record first booted shallow
+    # then moved deeper heals.  (_boot_depth was read once before
+    # the mount, above.)  Returns nonzero on EROFS so the caller can
+    # retry a read-only mount; other failures are already reported
+    # with the overlay.log reason.
+    if [ -z "$LOCAL" ]; then
+        printf 'parent mux host (depth %s)\n' "$_boot_depth" > "$MOUNT/etc/subhurd-parent-mux" 2>/dev/null && return 0
+        echo "subhurd-boot: cannot write parent-mux marker into $NAME upper" >&2
+        _ro=$(_overlay_ro_reason)
+        [ -n "$_ro" ] && echo "subhurd-boot: $_ro" >&2
+        unset _ro
+        return 1
+    else
+        # Loud on failure (except already-absent): a stale marker on
+        # a grandchild silently re-creates the wrong-device pfinet.
+        rm -f "$MOUNT/etc/subhurd-parent-mux" 2>/dev/null && return 0
+        [ -e "$MOUNT/etc/subhurd-parent-mux" ] || return 0
+        echo "subhurd-boot: cannot remove stale parent-mux marker from $NAME upper" >&2
+        _ro=$(_overlay_ro_reason)
+        [ -n "$_ro" ] && echo "subhurd-boot: $_ro" >&2
+        unset _ro
+        return 1
+    fi
+}
+# One retry total, for the transient read-only mount only: a
+# self-test that fails under load (exclusive rename answering
+# EOPNOTSUPP) leaves a live-but-writable-refusing translator, and
+# the launcher's reuse check would hand it straight back, so the
+# retry must goaway that translator first and let the launcher
+# start a fresh one (same upper/work, so state survives).  No
+# pid 1 has booted yet at this point, so nothing holds the mount
+# and a single-shot goaway succeeds.  A second failure is fatal:
+# a genuinely unwritable upper still fails, just once later.
+_overlay_mount_once || exit 1
+if ! _overlay_marker_write; then
+    if [ -n "$(_overlay_ro_reason)" ]; then
+        echo "subhurd-boot: retrying once after read-only mount for $NAME" >&2
+        timeout 10 settrans -g "$MOUNT" 2>/dev/null || true
+        _overlay_mount_once || exit 1
+        _overlay_marker_write || exit 1
+    else
+        exit 1
+    fi
 fi
 unset _boot_depth
 
