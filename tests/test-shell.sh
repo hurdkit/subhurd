@@ -319,6 +319,29 @@ grep -q 'dev/eth0m/\$SLOT' "$ROOT/tools/subhurd-boot" \
 # already-running fast path for nested records.
 grep -q 'PDEPTH0 + 1.*-le 4' "$ROOT/tools/subhurd-add" \
   && echo "ok: depth cap 4 in add" || { echo "FAIL: depth cap missing"; FAILURES=$((FAILURES+1)); }
+# Mux-host marker at every non-local depth (depth<=1 gate stranded
+# depth-2 hosts without /dev/eth0m for depth-3 prep): boot must
+# gate on LOCAL only, never on a depth bound.
+grep -q 'if \[ -z "$LOCAL" \]; then' "$ROOT/tools/subhurd-boot" \
+  && echo "ok: mux marker for every non-local boot" || { echo "FAIL: mux marker depth gate regressed"; FAILURES=$((FAILURES+1)); }
+! grep -q '_boot_depth" -le 1' "$ROOT/tools/subhurd-boot" \
+  && echo "ok: no depth bound on mux marker" || { echo "FAIL: depth bound on mux marker"; FAILURES=$((FAILURES+1)); }
+# Ancestor fabric-key append is bounded: hop cap + per-probe
+# timeouts, so a wedged ancestor mount cannot hang the add.
+grep -q '_hops.*-lt 8' "$ROOT/tools/subhurd-add" \
+  && echo "ok: ancestor walk hop-capped" || { echo "FAIL: ancestor walk unbounded"; FAILURES=$((FAILURES+1)); }
+grep -q 'timeout 5 stat "$MNT_ROOT/\$_anc/etc/hostname"' "$ROOT/tools/subhurd-add" \
+  && echo "ok: ancestor probes time-bounded" || { echo "FAIL: ancestor probes unbounded"; FAILURES=$((FAILURES+1)); }
+# Store/mnt whiteouts seeded at every depth (launcher has no
+# --depth switch any more; confinement kept for nested children).
+! grep -q 'depth_arg\|--depth=' "$ROOT/src/subhurd-overlay-mount.c" "$ROOT/tools/subhurd-boot" \
+  && echo "ok: no depth-based mask skip" || { echo "FAIL: depth mask skip reintroduced"; FAILURES=$((FAILURES+1)); }
+# Stale-upper heal in the seeder (raw stat + unlink-recreate).
+grep -q 'io_stat (f, &st)' "$ROOT/src/subhurd-overlay-mount.c" \
+  && echo "ok: whiteout heal stat present" || { echo "FAIL: whiteout heal missing"; FAILURES=$((FAILURES+1)); }
+# eth0m strip for non-hosts in init (both mask paths).
+[ "$(grep -c 'strip_eth0m_record ()' "$ROOT/src/masks.c")" -eq 2 ] \
+  && echo "ok: eth0m strip on both mask paths" || { echo "FAIL: eth0m strip paths"; FAILURES=$((FAILURES+1)); }
 grep -q 'RPORT=\$((3200 + SLOT))' "$ROOT/tools/subhurd-add" \
   && echo "ok: per-child relay port in add" || { echo "FAIL: relay port missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'RELAY_OK' "$ROOT/tools/subhurd-add" \
@@ -536,6 +559,20 @@ out=$(bash "$ROOT/tools/subhurd-logs" demo)
 case "$out" in *"boot line"*hook\ line*) echo "ok: logs collects console+hook";; *) echo "FAIL: logs: $out"; FAILURES=$((FAILURES+1));; esac
 out=$(bash "$ROOT/tools/subhurd-logs" demo --child-only)
 case "$out" in *"hook line"*boot\ line*) echo "FAIL: logs child-only leaked top";; *hook\ line*) echo "ok: logs --child-only";; *) echo "FAIL: logs child-only: $out"; FAILURES=$((FAILURES+1));; esac
+# Overlay diagnostics: launcher writes $BASE/<name>/overlay.log
+# (read-only mount reasons); logs must surface it top-side.
+printf 'overlay diag line\n' > "$SUBHURD_BASE/demo/overlay.log"
+out=$(bash "$ROOT/tools/subhurd-logs" demo)
+case "$out" in *"overlay diag line"*) echo "ok: logs collects overlay.log";; *) echo "FAIL: logs overlay: $out"; FAILURES=$((FAILURES+1));; esac
+# Read-only-mount boot retry: subhurd-boot goaways a translator
+# whose overlay.log holds the read-only reason and remounts once,
+# so a self-test that fails transiently under load heals without
+# an operator re-add; the retry is bounded to one attempt.
+grep -q 'retrying once after read-only mount' "$ROOT/tools/subhurd-boot" \
+  && grep -q 'timeout 10 settrans -g' "$ROOT/tools/subhurd-boot" \
+  && echo "ok: boot retries read-only mount once" || { echo "FAIL: boot read-only retry missing"; FAILURES=$((FAILURES+1)); }
+out=$(bash "$ROOT/tools/subhurd-logs" demo --child-only)
+case "$out" in *"overlay diag line"*) echo "FAIL: logs child-only leaked overlay";; *) echo "ok: logs --child-only excludes overlay";; *) echo "FAIL: logs child-only overlay: $out"; FAILURES=$((FAILURES+1));; esac
 out=$(bash "$ROOT/tools/subhurd-console" demo --no-follow -n 5)
 case "$out" in *"boot line"*) echo "ok: console attaches log";; *) echo "FAIL: console: $out"; FAILURES=$((FAILURES+1));; esac
 expect_rc 1 "console missing subhurd" bash "$ROOT/tools/subhurd-console" nosuch

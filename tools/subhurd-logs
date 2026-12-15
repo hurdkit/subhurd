@@ -6,6 +6,9 @@
 #   console.log   $BASE/<NAME>/console.log: boot's stdout/stderr
 #                 (subhurd-init diagnostics + child console output;
 #                 appended across restarts by subhurd-boot)
+#   overlay.log   $BASE/<NAME>/overlay.log: overlayfs translator
+#                 diagnostics (launcher-captured; read-only mount
+#                 reasons land here)
 #   hook logs     var/log/nullhook.log + watchdog.log read through
 #                 the overlay merged view at $MNT/<NAME>/... (the
 #                 child's own /var/log; on the top level these paths
@@ -28,8 +31,9 @@ unset _lib
 usage () {
   cat <<'EOF'
 usage: subhurd-logs NAME [-f] [-n LINES] [--child-only|--top-only]
-Print NAME's console.log, child hook logs (nullhook/watchdog) and
-the top-level gate log.  -f follows; -n limits lines per file.
+Print NAME's console.log and overlay.log, child hook logs
+(nullhook/watchdog) and the top-level gate log.  -f follows;
+-n limits lines per file.
 EOF
 }
 
@@ -79,6 +83,7 @@ $1"
 }
 if [ "$ONLY" != child ]; then
   add_file "$DIR/console.log" console
+  add_file "$DIR/overlay.log" overlay
   add_file "/var/log/subhurd-gate.log" gate
 fi
 if [ "$ONLY" != top ]; then

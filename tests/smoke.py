@@ -255,18 +255,31 @@ def poll_guest(remote, done_pred, timeout_s, interval=5, wait_tick=None):
     The poll shape every boot-wait needs: cat the marker/log files
     (they accumulate), keep the last non-empty output, stop when the
     predicate on the accumulated text holds.  Returns the last
-    accumulated output ("" on a silent deadline expiry)."""
+    accumulated output ("" on a silent deadline expiry).  Host-side
+    ssh timeouts inside the poll are counted and reported once per
+    poll, so a guest that stops answering reads as degraded polls
+    in the log instead of a silent hang that looks identical to a
+    slow boot (the deadline still ends the wait)."""
     deadline = time.time() + timeout_s
     acc = ""
+    polls = 0
+    timeouts = 0
     while time.time() < deadline:
         time.sleep(interval)
         if wait_tick:
             wait_tick(deadline)
-        out, _e, _r = guest_ssh(remote, timeout=10, check=False)
+        out, _e, rc = guest_ssh(remote, timeout=10, check=False)
+        polls += 1
+        if rc == 124:
+            timeouts += 1
         if out:
             acc = out
         if done_pred(acc):
             break
+    if timeouts:
+        print(f"    poll_guest: {timeouts}/{polls} polls timed out "
+              f"host-side (guest ssh unresponsive, deadline "
+              f"{timeout_s}s)", flush=True)
     return acc
 
 
@@ -526,11 +539,16 @@ def main():
             # when they exit before S_proc_child links them.  Deployed
             # loose like pfinet so every child proc inherits the fix;
             # the running top-level proc is not replaced.
+            # hkproc is the canonical proc home (relay watchdog,
+            # deferred alerts); the hurdkit build-tree proc is stock
+            # (no (hkproc) version marker, children record flavour
+            # stock and run without relay protection -- nested2
+            # wedged silently that way).  Deploy the hkproc build.
             proc_static = os.path.expanduser(
-                "~/src/hurdkit-4/build/hurd-servers/proc/proc")
+                "~/src/hkproc/build/proc")
             if not os.path.exists(proc_static):
-                raise Fail(f"missing {proc_static}; build the patched "
-                           "proc in the hurdkit tree first")
+                raise Fail(f"missing {proc_static}; build hkproc "
+                           "(`make -C ~/src/hkproc`) first")
             run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS,
                  proc_static, "root@127.0.0.1:/hurd/proc"], timeout=120)
             guest_ssh("chmod 0755 /hurd/overlayfs /hurd/ext2fs.static /hurd/startup /hurd/pfinet /hurd/proc; sync")
@@ -571,6 +589,22 @@ def main():
                 raise Fail(f"subhurd-add failed:\n{done[-2000:]}")
             listing = guest_ssh(f"{BASE}/bin/subhurd-list")
             step("subhurd-list:\n" + "\n".join("    " + l for l in listing.splitlines()))
+            # Every fresh child must run hkproc: subhurd-init records
+            # the flavour from /hurd/proc at each boot, and this deploy
+            # scps the hkproc build to the top level, so a stock or
+            # unknown marker means the deploy regressed (or a stale
+            # upper supplied its own stock /hurd/proc) and the child is
+            # silently without relay protection.  Fail loudly here
+            # instead of debugging a stock-proc wedge downstream.
+            flavours = guest_ssh(
+                f"for n in demo demo2; do "
+                f"printf '%s=' $n; "
+                f"tr -d ' \\t\\r' < {BASE}/mnt/$n/etc/subhurd-proc 2>/dev/null; "
+                f"echo; done")
+            step(f"proc flavours: {flavours.strip()!r}")
+            if "demo=hkproc" not in flavours or "demo2=hkproc" not in flavours:
+                raise Fail(f"children not on hkproc (deploy regressed?): "
+                           f"{flavours!r}")
 
             step("login into each subhurd from the guest")
             guest_ssh(f"scp -i {SSH_KEY} {SSH_KEY} /tmp/hkey2 2>/dev/null || true")
@@ -682,6 +716,17 @@ def main():
                 if slines[:2] != [name, "0"]:
                     raise Fail(f"{name} login: got {slines!r}, want [{name!r}, '0']")
                 step(f"  {name} ({ip}) login OK")
+            # Same hkproc gate for the soak fleet: concurrent boots
+            # are exactly where a stock fallback would hide.
+            flavours = guest_ssh(
+                f"for n in soak1 soak2 soak3 soak4; do "
+                f"printf '%s=' $n; "
+                f"tr -d ' \\t\\r' < {BASE}/mnt/$n/etc/subhurd-proc 2>/dev/null; "
+                f"echo; done")
+            step(f"proc flavours: {flavours.strip()!r}")
+            if any(f"{n}=hkproc" not in flavours
+                   for n in ("soak1", "soak2", "soak3", "soak4")):
+                raise Fail(f"soak fleet not on hkproc: {flavours!r}")
             # Re-verify demo after soak boots (fabric isolation).
             out = splice_login("10.0.2.11")
             dlines = marked_lines(out)
@@ -1445,6 +1490,12 @@ def main():
         # still get the log text even if the guest later wedges).
         for remote, local in (("cat /tmp/apply.log 2>/dev/null", "apply.log"),
                               ("cat /tmp/addboth.log 2>/dev/null", "addboth.log"),
+                              # overlay.log carries the mount read-only
+                              # reason (self-test step + errno) that the
+                              # bare EROFS marker failure hides; snapshot
+                              # demo/demo2 on every exit, pass or fail.
+                              (f"cat {BASE}/demo/overlay.log {BASE}/demo2/overlay.log 2>/dev/null",
+                               "overlay.log"),
                               ("cat /tmp/add45.s1.log /tmp/add45.s2.log 2>/dev/null",
                                "add45.log"),
                               ("cat /tmp/add78.log 2>/dev/null", "add78.log"),
