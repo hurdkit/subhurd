@@ -172,6 +172,43 @@ install_procfs_record (void)
 #endif
 }
 
+/* Strip the inherited passive translator record on /dev/eth0m for
+   non-mux-host children.  The base image ships eth0m bound to the
+   top-level mux (--interface=/dev/vnet0); through a nested lower
+   that record reaches depth-2+ merged views, and any lookup of
+   /dev/eth0m there autostarts a mux on a device that does not
+   exist in that namespace, hanging until timeout (observed live:
+   depth-2 pfinet startup wedged on the eth0m lookup, TCP dead
+   while ICMP answered via promiscuous eth0).  Mux hosts
+   (marker present) keep the record: their hook
+   replaces it active-only with --interface=/dev/eth0.  Non-hosts
+   never legitimately traverse /dev/eth0m (their eth0 is the
+   boot -f slot mapping), so clearing the record is safe.
+   O_RDONLY + O_NOTRANS so the strip never autostarts the record
+   it removes; failures log and skip (boot must not die here). */
+void
+strip_eth0m_record (void)
+{
+#ifdef __GNU__
+  file_t node = file_name_lookup ("/dev/eth0m", O_RDONLY | O_NOTRANS, 0);
+  if (node == MACH_PORT_NULL)
+    {
+      if (errno != ENOENT)
+	console ("subhurd-init: lookup /dev/eth0m: %s\n", strerror (errno));
+      return;
+    }
+  {
+    error_t err = file_set_translator (node, FS_TRANS_SET, 0, 0, NULL, 0,
+				       MACH_PORT_NULL,
+				       MACH_MSG_TYPE_COPY_SEND);
+    if (err)
+      console ("subhurd-init: strip /dev/eth0m record: %s\n",
+	       strerror (err));
+  }
+  mach_port_deallocate (mach_task_self (), node);
+#endif
+}
+
 void
 console (const char *fmt, ...)
 {

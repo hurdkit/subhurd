@@ -19,19 +19,18 @@
 # the top-level mux slot, so frames for locally-addressed vdev
 # MACs are suppressed from leaking upstream by the top mux.
 # The mux and dual-interface pfinet are ONLY for mux hosts
-# (depth <= 1 non-local boots): subhurd-boot writes
-# /etc/subhurd-parent-mux only into such a child's upper.  Every
-# other child (top-level depth-0 children, and depth-2+
-# grandchildren such as parent-local records, whose own
-# /dev/eth0m is their boot -f mapping to the parent's mux slot)
-# must run the plain single-interface pfinet on eth0: with the mux
-# hook a grandchild binds /dev/eth0m/0 in its own namespace (its
-# boot -f slot device, not a gateway vdev), ifup configures an
-# address pfinet never queued on (no sockets queued, banner
-# connects hang pre-auth forever), and ICMP still answers via the
-# promiscuous eth0 device, masking the breakage (measured live
-# 2026-12-12: lk1 pfinet had {/dev/eth0m/0, eth0} with the address
-# on the unqueued device).
+# (every non-local boot, any depth): subhurd-boot writes
+# /etc/subhurd-parent-mux into such a child's upper.  The only
+# non-hosts are parent-local records (Option B), whose own
+# /dev/eth0m is their boot -f mapping to the parent's mux slot;
+# those must run the plain single-interface pfinet on eth0: with
+# the mux hook a local grandchild binds /dev/eth0m/0 in its own
+# namespace (its boot -f slot device, not a gateway vdev), ifup
+# configures an address pfinet never queued on (no sockets
+# queued, banner connects hang pre-auth forever), and ICMP still
+# answers via the promiscuous eth0 device, masking the breakage
+# (measured live 2026-12-12: lk1 pfinet had {/dev/eth0m/0, eth0}
+# with the address on the unqueued device).
 if [ -f /etc/subhurd-parent-mux ]; then
 for i in 1 2 3; do /usr/bin/settrans -a /dev/eth0m /hurd/eth-multiplexer --interface=/dev/eth0 </etc/hostname >>/var/log/nullhook.log 2>&1 && break; sleep 2; done
 for i in 1 2 3; do /usr/bin/settrans -a /servers/socket/2 /hurd/pfinet -6 /servers/socket/26 --interface=/dev/eth0m/0 --interface=eth0 && break; sleep 2; done

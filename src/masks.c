@@ -580,6 +580,10 @@ apply_masks (const char *name, const char *ip, const char *gateway,
 	      ensure_sshd_maxstartups ();
 	      ensure_bash_as_sh ();
 	      record_proc_flavour ();
+	      /* Older masked uppers may still carry the inherited
+		 eth0m record: strip it for non-hosts on every boot. */
+	      if (access ("/etc/subhurd-parent-mux", F_OK) != 0)
+		strip_eth0m_record ();
 	      sync ();
 	      return 1;
 	    }
@@ -685,6 +689,16 @@ apply_masks (const char *name, const char *ip, const char *gateway,
      mapping to eth0m/<slot>); writes go to the upper.
      file_set_translator needs no fork (none available yet).  */
   set_socket_translators ();
+
+  /* Non-mux-host children (no parent-mux marker: depth>=2 or
+     parent-local) must not inherit the top-level eth0m mux record
+     through their lower: autostarting it inside the child hangs
+     on a nonexistent device and wedges pfinet startup (TCP dead,
+     ICMP answering via promiscuous eth0).  Strip it here, fork-free,
+     before the hook runs.  Hosts keep it: their hook replaces it
+     active-only. */
+  if (access ("/etc/subhurd-parent-mux", F_OK) != 0)
+    strip_eth0m_record ();
 
   /* Pre-install the /proc procfs passive record: rcS's `mount -t proc
      none /proc -ocompatible` forks /hurd/procfs through the child
