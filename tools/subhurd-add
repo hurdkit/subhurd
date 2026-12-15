@@ -488,9 +488,9 @@ PARENT_PORT=
 # in THIS namespace's /root/.ssh/authorized_keys (every subhurd
 # inherits that file through its overlay at BOOT time, so the
 # key works in every parent booted afterwards; a parent already
-# running keeps its booted upper copy and still needs the pub
-# appended there too -- the prep ssh below then fails loudly
-# rather than silently, and restarting the parent picks it up).
+# running keeps its booted upper copy, so the nested prep below
+# appends the pub through that parent's own mount (see there)
+# instead of demanding a parent restart).
 # Rotation is deliberate: existing key + .pub are never touched.
 # ssh-keygen must exist (openssh-client/coreutils class
 # dependency the tools already assume); failure is loud.
@@ -553,6 +553,40 @@ elif [ -n "$PARENT" ]; then
     echo "subhurd-add: parent $PARENT has no ip/port recorded" >&2; exit 1; }
   [ -r "$PARENT_KEY" ] || {
     echo "subhurd-add: parent ssh key $PARENT_KEY not readable (nested prep needs it)" >&2; exit 1; }
+  # Authorize the fabric pub in every RUNNING ancestor's merged
+  # authorized_keys, through its mount, before the prep ssh below
+  # needs it: a parent booted before the key existed keeps its old
+  # upper copy, so the top-level append alone leaves its sshd
+  # denying the prep login (Permission denied on first nest after
+  # a key bootstrap against a live parent).  The merged path is
+  # the ancestor mount's root/.ssh/authorized_keys; the append is
+  # idempotent (key-exact grep) and needs no restart because sshd
+  # re-reads the file per login.  A non-running or unmounted
+  # ancestor is skipped quietly: its next boot inherits the
+  # top-level file, and a genuinely dead one fails the prep ssh
+  # below with its own diagnostic.
+  _fabpub=$(cat "$PARENT_KEY.pub" 2>/dev/null)
+  if [ -n "$_fabpub" ]; then
+    # Bounded walk: depth cap 4 ancestors max, every mount probe
+    # under a short timeout -- a wedged ancestor overlay must
+    # degrade to a skipped append (prep below fails loudly),
+    # never hang the add; a cyclic parent chain stops at the cap.
+    _anc=$PARENT
+    _hops=0
+    while [ -n "$_anc" ] && [ "$_anc" != top ] && [ "$_hops" -lt 8 ]; do
+      _ak="$MNT_ROOT/$_anc/root/.ssh/authorized_keys"
+      if timeout 5 stat "$MNT_ROOT/$_anc/etc/hostname" >/dev/null 2>&1 \
+         && ! timeout 5 grep -Fq "$_fabpub" "$_ak" 2>/dev/null; then
+        timeout 5 mkdir -p "$MNT_ROOT/$_anc/root/.ssh" 2>/dev/null || true
+        timeout 5 sh -c 'printf "%s\n" "$1" >> "$2"' _ "$_fabpub" "$_ak" 2>/dev/null || true
+        timeout 5 chmod 0700 "$MNT_ROOT/$_anc/root/.ssh" 2>/dev/null || true
+        timeout 5 chmod 0600 "$_ak" 2>/dev/null || true
+      fi
+      _anc=$(timeout 5 awk '/^parent /{print $2}' "$BASE/$_anc/config" 2>/dev/null)
+      _hops=$((_hops + 1))
+    done
+    unset _fabpub _anc _ak _hops
+  fi
   # Parent prep (idempotent): ensure the nested gateway address on
   # the parent mux vdev 0.  The parent pfinet is the dual-interface
   # one from the runsystem hook; ifconfig on the vdev ANSWERS on
