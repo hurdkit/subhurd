@@ -134,6 +134,22 @@ out=$(bash "$ROOT/tools/subhurd-top" demo 2>/dev/null); rc=$?
 case "$out" in *"(via ns"*) echo "ok: top ns despite garbage boot pidfile";; *) echo "FAIL: top ns garbage pid: rc=$rc $out"; FAILURES=$((FAILURES+1));; esac
 rm -f "$SUBHURD_BASE/demo/pids/proc-ns.sock" "$SUBHURD_BASE/bin/subhurd-proc-list"
 
+# Proc flavour helper (production lib): hkproc/stock pass through,
+# garbage/missing latch unknown (the safe gate value).
+mkdir -p "$T/mnt/flav/etc"
+printf 'hkproc\n' > "$T/mnt/flav/etc/subhurd-proc"
+[ "$(SUBHURD_BASE=$T/base SUBHURD_OVERLAY_MNT=$T/mnt bash -c '. "$1/lib/subhurd-lib.sh" >/dev/null 2>&1; subhurd_proc_flavour "$2" flav' _ "$ROOT" "$T/mnt")" = hkproc ] \
+  && echo "ok: flavour helper hkproc" || { echo "FAIL: flavour helper hkproc"; FAILURES=$((FAILURES+1)); }
+printf 'stock\r\n' > "$T/mnt/flav/etc/subhurd-proc"
+[ "$(SUBHURD_BASE=$T/base SUBHURD_OVERLAY_MNT=$T/mnt bash -c '. "$1/lib/subhurd-lib.sh" >/dev/null 2>&1; subhurd_proc_flavour "$2" flav' _ "$ROOT" "$T/mnt")" = stock ] \
+  && echo "ok: flavour helper stock (CR stripped)" || { echo "FAIL: flavour helper stock"; FAILURES=$((FAILURES+1)); }
+printf 'bogus\n' > "$T/mnt/flav/etc/subhurd-proc"
+[ "$(SUBHURD_BASE=$T/base SUBHURD_OVERLAY_MNT=$T/mnt bash -c '. "$1/lib/subhurd-lib.sh" >/dev/null 2>&1; subhurd_proc_flavour "$2" flav' _ "$ROOT" "$T/mnt")" = unknown ] \
+  && echo "ok: flavour helper garbage = unknown" || { echo "FAIL: flavour garbage"; FAILURES=$((FAILURES+1)); }
+rm -f "$T/mnt/flav/etc/subhurd-proc"
+[ "$(SUBHURD_BASE=$T/base SUBHURD_OVERLAY_MNT=$T/mnt bash -c '. "$1/lib/subhurd-lib.sh" >/dev/null 2>&1; subhurd_proc_flavour "$2" flav' _ "$ROOT" "$T/mnt")" = unknown ] \
+  && echo "ok: flavour helper missing = unknown" || { echo "FAIL: flavour missing"; FAILURES=$((FAILURES+1)); }
+
 # --- stop writes marker; start clears it (stubbed add) ---------------
 echo $$ > "$SUBHURD_BASE/demo/pids/boot"
 bash "$ROOT/tools/subhurd-stop" demo >/dev/null
@@ -341,6 +357,24 @@ grep -q 'boot_targets' "$ROOT/tools/subhurd-teardown" \
 grep -q 'subhurd_pid_num' "$ROOT/lib/subhurd-lib.sh" \
   && grep -q 'subhurd_pid_live' "$ROOT/tools/subhurd-stop" \
   && echo "ok: shared pid validation in lib/stop" || { echo "FAIL: shared pid validation missing"; FAILURES=$((FAILURES+1)); }
+# Optional hkproc inspection: init records proc flavour every boot
+# (both mask paths), top gates only the relay path on it (ns stays
+# flavour-blind), SUBHURD_NO_NS_SOCK suppresses the boot socket.
+grep -q 'record_proc_flavour ()' "$ROOT/src/masks.c" \
+  && [ "$(grep -c 'record_proc_flavour ();' "$ROOT/src/masks.c")" -ge 2 ] \
+  && echo "ok: init records proc flavour on both mask paths" || { echo "FAIL: flavour record missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'FLAVOUR.*hkproc.*have_top_ps' "$ROOT/tools/subhurd-top" \
+  && grep -q 'SUBHURD_INSPECTION' "$ROOT/tools/subhurd-top" \
+  && grep -q 'FLAVOUR" = hkproc.*GVIA=top' "$ROOT/tools/subhurd-top" \
+  && grep -q 'FLAVOUR_MARKER' "$ROOT/src/masks.c" \
+  && grep -q 'subhurd_proc_flavour' "$ROOT/tools/subhurd-top" \
+  && grep -q 'subhurd_proc_flavour' "$ROOT/tools/subhurd-add" \
+  && grep -q 'timeout 3 head -n 1' "$ROOT/lib/subhurd-lib.sh" \
+  && grep -q 'O_NONBLOCK' "$ROOT/src/masks.c" \
+  && grep -q 'PROC_FLAVOUR_PROBE_MAX' "$ROOT/src/masks.c" \
+  && echo "ok: top gates relay on proc flavour" || { echo "FAIL: top flavour gate missing"; FAILURES=$((FAILURES+1)); }
+grep -q 'SUBHURD_NO_NS_SOCK' "$ROOT/tools/subhurd-boot" \
+  && echo "ok: boot honours NO_NS_SOCK" || { echo "FAIL: NO_NS_SOCK knob missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'pids/splice' "$ROOT/tools/subhurd-claim-slot" \
   && echo "ok: claim-slot splice guard" || { echo "FAIL: claim-slot splice guard missing"; FAILURES=$((FAILURES+1)); }
 grep -q 'subhurd_banner_ok 127\.0\.0\.1' "$ROOT/tools/subhurd-status" \
@@ -675,6 +709,39 @@ case "$out" in
   *"disagrees"*) echo "FAIL: matching --parent refused: $out"; FAILURES=$((FAILURES+1));;
   *) echo "ok: explicit matching --parent accepted inside";;
 esac
+# Fabric key bootstrap: a full-B nested add with no parent.key
+# generates it (and authorizes the pub half) instead of dying at
+# the readability check.  HOME points at a temp dir so the
+# append lands in $T/home/.ssh, never the real one.  The add
+# itself then fails later (no parent mux on the host) -- the
+# key assertions are what matter: generated private+pub at
+# 0600/0644-ish, pub authorized, message printed.
+_never=$(SUBHURD_PARENT_KEY=$T/base/parent.key HOME=$T/home true 2>/dev/null; echo ok)
+rm -f "$SUBHURD_BASE/parent.key" "$SUBHURD_BASE/parent.key.pub"
+rm -rf "$T/home"; mkdir -p "$T/home"
+out=$(HOME=$T/home timeout 30 bash "$ROOT/tools/subhurd-add" nestboot --parent par 2>&1); rc=$?
+if [ -s "$SUBHURD_BASE/parent.key" ] && [ -s "$SUBHURD_BASE/parent.key.pub" ] \
+   && [ "$(stat -c %a "$SUBHURD_BASE/parent.key")" = 600 ] \
+   && grep -Fq "$(cat "$SUBHURD_BASE/parent.key.pub")" "$T/home/.ssh/authorized_keys" 2>/dev/null \
+   && case "$out" in *"generated parent fabric key"*) true;; *) false;; esac; then
+  echo "ok: nested add bootstraps parent fabric key"
+else
+  echo "FAIL: fabric key bootstrap (rc=$rc): $out"; ls -la "$SUBHURD_BASE"/parent.key* "$T/home/.ssh/" 2>&1; FAILURES=$((FAILURES+1))
+fi
+# Partial pair: private half present, .pub missing (crashed
+# earlier bootstrap / hand-copied key).  Must regenerate as a
+# pair, not strand: new key material differs, pub authorized.
+cp "$SUBHURD_BASE/parent.key" "$T/partial.key"
+rm -f "$SUBHURD_BASE/parent.key.pub"
+out=$(HOME=$T/home timeout 30 bash "$ROOT/tools/subhurd-add" nestboot2 --parent par 2>&1); rc=$?
+if [ -s "$SUBHURD_BASE/parent.key.pub" ] \
+   && ! cmp -s "$T/partial.key" "$SUBHURD_BASE/parent.key" \
+   && [ "$(stat -c %a "$SUBHURD_BASE/parent.key")" = 600 ] \
+   && grep -Fq "$(cat "$SUBHURD_BASE/parent.key.pub")" "$T/home/.ssh/authorized_keys" 2>/dev/null; then
+  echo "ok: partial fabric pair regenerated"
+else
+  echo "FAIL: partial-pair regeneration (rc=$rc): $out"; ls -la "$SUBHURD_BASE"/parent.key* 2>&1; FAILURES=$((FAILURES+1))
+fi
 # List inside: descendants only (lk1 shown; unrelated top rows and
 # par itself hidden).
 out=$(SUBHURD_ID_FILE=$T/idfile.d/subhurd-id bash "$ROOT/tools/subhurd-list" 2>&1)

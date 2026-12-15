@@ -700,14 +700,10 @@ def main():
             # mux fabric (10.0.3.x, gateway 10.0.3.2 on the parent
             # dual-interface pfinet).  Own upper/slot/IP; login from
             # inside soak1 over ssh to the child's 10.0.3.x IP.
-            # The parent key for prep/boot verification is staged at
-            # $BASE/parent.key by the harness (subhurd-add prep and
-            # subhurd-boot read it there by default).
+            # The parent fabric key is bootstrapped by subhurd-add
+            # itself on first nested use (generated + authorized);
+            # no harness staging needed.
             step("nest: add nested1 --parent soak1, login from parent")
-            run(["scp", "-i", SSH_KEY, "-P", str(port), *SSH_OPTS, SSH_KEY,
-                 "root@127.0.0.1:/tmp/hkey2"], timeout=60)
-            guest_ssh(f"chmod 0600 /tmp/hkey2; cp /tmp/hkey2 {BASE}/parent.key; "
-                      f"chmod 0600 {BASE}/parent.key; true")
             guest_ssh(f"rm -f /tmp/nestadd.done; nohup sh -c "
                       f"'{BASE}/bin/subhurd-add nested1 --parent soak1; "
                       "echo NESTADD:$? > /tmp/nestadd.done' >/tmp/nestadd.log 2>&1 &")

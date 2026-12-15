@@ -101,7 +101,8 @@ static const char *const extra_mask_refused_prefixes[] = {
 };
 
 static const char *const extra_mask_refused_files[] = {
-  MARKER, "/etc/hostname", "/etc/machine-id", "/etc/network/interfaces",
+  MARKER, FLAVOUR_MARKER, "/etc/hostname", "/etc/machine-id",
+  "/etc/network/interfaces",
   "/etc/hosts", "/etc/fstab", "/etc/passwd", "/etc/shadow",
   "/etc/group", "/etc/gshadow", "/etc/passwd-", "/etc/shadow-",
   "/etc/group-", "/etc/gshadow-", "/home", "/etc/init.d/urandom",
@@ -476,6 +477,71 @@ ensure_sshd_maxstartups (void)
   free (grown);
 }
 
+/* Classify a proc binary image by its version token.  The token
+   is the (hkproc) suffix hkproc appends to argp_program_version;
+   a non-empty image without it is some stock build.  Empty means
+   the probe read nothing (missing/unreadable/special file). */
+const char *
+proc_flavour_of (const char *buf, size_t len)
+{
+  static const char token[] = "(hkproc)";
+  if (len == 0)
+    return "unknown";
+  if (memmem (buf, len, token, sizeof token - 1))
+    return "hkproc";
+  return "stock";
+}
+
+/* Record which proc build this subhurd booted: file-probe
+   /hurd/proc for the hkproc version token (never execute it: a
+   wedged binary must not stall boot).  Written every boot on
+   both mask paths, like the ensure_* hooks, because the binary
+   can change between boots.  Probe failure is non-fatal.
+   The read is bounded and non-blocking by construction: this
+   runs in pid 1 before any proc server exists, so an unbounded
+   fread of a FIFO/special file (e.g. /hurd/proc replaced by a
+   translator record) would wedge boot behind a read that never
+   returns, with no timeout machinery available pre-proc.  Cap
+   the bytes (the token sits in the version string, early in the
+   image), open O_NONBLOCK so a FIFO open cannot wait for a
+   writer, and treat short reads as unknown rather than spinning. */
+#define PROC_FLAVOUR_PROBE_MAX (1 << 20)
+
+static void
+record_proc_flavour (void)
+{
+  char *contents = NULL;
+  size_t len = 0;
+  const char *flavour = "unknown";
+
+  int fd = open ("/hurd/proc", O_RDONLY | O_NONBLOCK);
+  if (fd >= 0)
+    {
+      char *buf = malloc (PROC_FLAVOUR_PROBE_MAX);
+      if (buf)
+	{
+	  ssize_t nread;
+	  while (len < PROC_FLAVOUR_PROBE_MAX
+		 && (nread = read (fd, buf + len,
+				   PROC_FLAVOUR_PROBE_MAX - len)) > 0)
+	    len += (size_t) nread;
+	  contents = buf;
+	}
+      close (fd);
+    }
+  if (contents)
+    {
+      flavour = proc_flavour_of (contents, len);
+      free (contents);
+    }
+  {
+    char line[32];
+    snprintf (line, sizeof line, "%s\n", flavour);
+    if (write_file (FLAVOUR_MARKER, line, strlen (line), 0644) < 0)
+      console ("subhurd-init: proc flavour record failed (continuing)\n");
+  }
+}
+
 /* Apply the first-boot mask list, or confirm the subhurd was
    masked before and only top up idempotent hooks.  Split out
    of main so main stays: parse argv, switch roots, hand off.
@@ -513,6 +579,7 @@ apply_masks (const char *name, const char *ip, const char *gateway,
 	      ensure_ssh_probe_removed ();
 	      ensure_sshd_maxstartups ();
 	      ensure_bash_as_sh ();
+	      record_proc_flavour ();
 	      sync ();
 	      return 1;
 	    }
@@ -687,6 +754,7 @@ apply_masks (const char *name, const char *ip, const char *gateway,
   ensure_ssh_probe_removed ();
   ensure_sshd_maxstartups ();
   ensure_bash_as_sh ();
+  record_proc_flavour ();
 
   /* Operator-supplied extra masks run last, after the built-in list
      (a mask here may therefore undo nothing built-in by accident:

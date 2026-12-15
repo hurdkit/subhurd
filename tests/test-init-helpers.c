@@ -88,6 +88,7 @@ main (void)
   check_refused ("/etc/init.d/urandom", 1);
   check_refused ("/root/.ssh/authorized_keys", 1);
   check_refused (MARKER, 1);
+  check_refused (FLAVOUR_MARKER, 1);
   check_refused ("/servers/socket/2", 1);
   check_refused ("/servers/socket/26", 1);
   /* Pseudo-fs refused prefixes carry a trailing slash ("/proc/"),
@@ -111,6 +112,24 @@ main (void)
   check_refused ("/home/user/file", 0);
   check_refused ("/etc/ssh/sshd_config", 0);
   check_refused ("/servers/socket/2extra", 0);
+
+  /* Proc flavour verdicts: token present (anywhere, including
+     straddling the buffer end) is hkproc; a non-empty image
+     without it is stock; empty is unknown (probe read nothing). */
+  {
+    static const char stock_img[] = "proc (GNU Hurd) 0.9\0binary-bytes";
+    static const char hk_img[] = "proc (GNU Hurd) 0.9.local (hkproc)\0more";
+    static const char tail_img[] = "prefix-bytes (hkpro";
+    if (strcmp (proc_flavour_of (hk_img, sizeof hk_img - 1), "hkproc") != 0
+	|| strcmp (proc_flavour_of (stock_img, sizeof stock_img - 1), "stock") != 0
+	|| strcmp (proc_flavour_of (tail_img, sizeof tail_img - 1), "stock") != 0
+	|| strcmp (proc_flavour_of ("", 0), "unknown") != 0
+	|| strcmp (proc_flavour_of (NULL, 0), "unknown") != 0)
+      {
+	printf ("FAIL: proc_flavour_of verdicts\n");
+	failures++;
+      }
+  }
 
   /* Password locking: the user field becomes `*'; the remainder
      is the fixed aging suffix (the source remainder is dropped

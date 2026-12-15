@@ -35,9 +35,10 @@ unset _lib
 usage () {
   cat <<'EOF'
 usage: subhurd-top NAME [-n N] [--interval S]
-Sample NAME's task/CPU/RSS table from the top level (proc relay
-and namespace socket via subhurd-proc-list; falls back to one
-bounded ssh inside when neither top path resolves).
+Sample NAME's task/CPU/RSS table from the top level (namespace
+socket, then proc relay on hkproc only, via subhurd-proc-list;
+falls back to one bounded ssh inside otherwise).
+SUBHURD_INSPECTION=ssh forces the ssh fallback (skips ns too).
 Exits 0 when sampled, 1 when no such subhurd or sshd down on the
 fallback path, 2 on usage errors.
 EOF
@@ -144,6 +145,28 @@ sample_ns () {
   timeout 10 "$HELPER" --ns "$NS_SOCK" 2>/dev/null
 }
 
+# Proc flavour of THIS subhurd (marker written by subhurd-init
+# each boot from a file-probe of its /hurd/proc): the relay path
+# is only attempted on hkproc.  Stock/unknown skips relay (its
+# unbounded relays are the expensive failure mode); the ns path
+# stays flavour-blind (socket-gated below).  SUBHURD_INSPECTION=
+# ssh forces ssh outright; unknown values warn and mean auto.
+# Marker path follows the record: inside a parent, NAME's mount
+# is the parent's private registry, not $MNT_ROOT (top default);
+# $MNT_ROOT/<NAME> there resolves through the parent's merged
+# view to a same-named TOP record's mount (or nothing) -- the
+# wrong census would then latch relay/ssh for the local child.
+case "$DIR" in
+  "$BASE/local/"*) FLAVOUR_MNT=$(subhurd_local_root "$(subhurd_marker_parent)")/mnt ;;
+  *) FLAVOUR_MNT=$MNT_ROOT ;;
+esac
+FLAVOUR=$(subhurd_proc_flavour "$FLAVOUR_MNT" "$NAME")
+INSPECTION=${SUBHURD_INSPECTION:-auto}
+case "$INSPECTION" in
+  auto|ssh) ;;
+  *) echo "subhurd-top: unknown SUBHURD_INSPECTION=$INSPECTION (using auto)" >&2; INSPECTION=auto ;;
+esac
+
 # Initial latch: ns first, then the top relay, else ssh.  The
 # pid-form "success" is a false positive whenever it fires: stock
 # proc's getallpids ignores its caller handle and enumerates the
@@ -158,7 +181,10 @@ sample_ns () {
 # garbage/dead boot pidfile never blocks it.  Exception: a stopped
 # subhurd's stale socket (pre-teardown-fix boots) must not be
 # probed -- the stopped marker means no boot is listening.
-if [ -S "$NS_SOCK" ] && [ ! -f "$DIR/stopped" ]; then GVIA=ns; elif have_top_ps; then GVIA=top; else GVIA=ssh; fi
+if [ "$INSPECTION" = ssh ]; then GVIA=ssh
+elif [ -S "$NS_SOCK" ] && [ ! -f "$DIR/stopped" ]; then GVIA=ns
+elif [ "$FLAVOUR" = hkproc ] && have_top_ps; then GVIA=top
+else GVIA=ssh; fi
 
 header () { # via-label: the round header, printed only on success
   printf 'subhurd-top %s slot %s ip %s mode %s (via %s, round %s/%s)\n' \
@@ -181,8 +207,16 @@ sample_once () {
       return 0
     fi
     # Socket stale (boot died) or wedged: fall through to the
-    # relay path in this same round, then ssh.  Never fail here.
-    GVIA=top
+    # relay path in this same round, then ssh -- but on stock/
+    # unknown the relay is gated off entirely (see the latch):
+    # go straight to ssh instead of paying a bounded relay
+    # round that cannot be trusted.  Re-read the flavour marker
+    # here (bounded inside the helper): a long-running top
+    # outlives proc swaps + restarts, and the startup latch
+    # would otherwise pin the old flavour for its whole life.
+    # Never fail here.
+    FLAVOUR=$(subhurd_proc_flavour "$FLAVOUR_MNT" "$NAME")
+    if [ "$FLAVOUR" = hkproc ]; then GVIA=top; else GVIA=ssh; fi
   fi
   if [ "$GVIA" = top ]; then
     # Relay enumeration via the helper (boots without a socket).

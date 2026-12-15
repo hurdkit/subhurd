@@ -89,6 +89,32 @@ subhurd_pid_num () {
 # constant, one derivation -- every tool must agree.
 SUBHURD_LOCAL_FABRIC_BASE=16
 
+# subhurd_marker_first_line PATH: print PATH's first line (without
+# trailing newline), bounded by timeout 3.  Every marker read in
+# the tools goes through this one place: markers live inside a
+# subhurd's overlay upper, and an unbounded read of a wedged
+# overlay would hang the caller (top at startup, add in its
+# ready path, anything resolving a parent) with nothing to time
+# it out.  Empty on missing/unreadable/timed-out.  timeout(1)
+# exists on every target (the tools already depend on it).
+subhurd_marker_first_line () {
+  timeout 3 head -n 1 "$1" 2>/dev/null || true
+}
+
+# subhurd_proc_flavour MNTDIR NAME: print NAME's recorded proc
+# flavour (hkproc/stock/unknown) from MNTDIR/NAME/etc/subhurd-proc,
+# the marker subhurd-init rewrites every boot from a file-probe
+# of /hurd/proc.  Anything else (missing marker, garbage, timeout)
+# is unknown -- the safe latch: consumer gates (top's relay path)
+# then skip the risky path while flavour-blind paths still run.
+# MNTDIR is the registry mount root the caller resolved (top's
+# default $MNT_ROOT, or a parent's private registry inside it).
+subhurd_proc_flavour () {
+  _spf=$(subhurd_marker_first_line "$1/$2/etc/subhurd-proc" | tr -d ' \t\r')
+  case "$_spf" in hkproc|stock|unknown) echo "$_spf" ;; *) echo unknown ;; esac
+  unset _spf
+}
+
 # subhurd_marker_parent: print the enclosing subhurd's name from
 # the /etc/subhurd-id marker (written by subhurd-init on first
 # boot; content is the subhurd's own name, newline-terminated),
@@ -100,7 +126,7 @@ SUBHURD_LOCAL_FABRIC_BASE=16
 subhurd_marker_parent () {
   _smf=${SUBHURD_ID_FILE:-/etc/subhurd-id}
   [ -f "$_smf" ] || return 0
-  _smv=$(head -n 1 "$_smf" 2>/dev/null | tr -d ' \t\r\n')
+  _smv=$(subhurd_marker_first_line "$_smf" | tr -d ' \t\r\n')
   subhurd_valid_name "$_smv" 2>/dev/null && [ -n "$_smv" ] && echo "$_smv"
   unset _smf _smv
 }

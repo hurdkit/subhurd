@@ -25,6 +25,19 @@ unset _lib
 # TOOLBIN for exactly that reason.
 TOOLBIN=$BASE/bin
 
+# One-line notice when NAME runs stock proc (marker written by
+# subhurd-init each boot): relay inspection is off, top uses
+# ns-if-present else ssh.  Called on every success exit (fresh
+# boots and the already-running report alike: the already-running
+# path is where a long-lived stock deployment gets re-reported).
+# Reads the marker under the CURRENT registry roots, so it must
+# be defined and called after the local-mode switch below.
+note_stock_proc () {
+  if [ "$(subhurd_proc_flavour "$MNT_ROOT" "$NAME")" = stock ]; then
+    echo "subhurd-add: note: $NAME runs stock proc; subhurd-top relay inspection unavailable (ssh fallback)" >&2
+  fi
+}
+
 NAME=
 IP=
 PORT=
@@ -240,6 +253,7 @@ if [ -d "$DIR" ]; then
       echo "subhurd-add: $NAME boot pid alive but overlay mount dead; restarting" >&2
     else
       echo "$NAME already running: ssh -p $(awk '/^port /{print $2}' "$DIR/config") localhost"
+      note_stock_proc
       exit 0
     fi
   fi
@@ -467,6 +481,53 @@ fi
 PARENT_IP=
 PARENT_KEY=${SUBHURD_PARENT_KEY:-$PRE_SWITCH_BASE/parent.key}
 PARENT_PORT=
+# Fabric key bootstrap (full B only; parent-local never ssh's):
+# the prep/chain ssh below authenticates with $BASE/parent.key,
+# which nothing used to create -- the harness staged it by hand.
+# Generate it on first nested use and authorize its public half
+# in THIS namespace's /root/.ssh/authorized_keys (every subhurd
+# inherits that file through its overlay at BOOT time, so the
+# key works in every parent booted afterwards; a parent already
+# running keeps its booted upper copy and still needs the pub
+# appended there too -- the prep ssh below then fails loudly
+# rather than silently, and restarting the parent picks it up).
+# Rotation is deliberate: existing key + .pub are never touched.
+# ssh-keygen must exist (openssh-client/coreutils class
+# dependency the tools already assume); failure is loud.
+# Partial-pair guard: a crashed earlier bootstrap (or a manual
+# copy of the private half alone) must not strand the pair --
+# a readable private key with a missing .pub is regenerated as
+# a pair, never "completed" by deriving a pub from a possibly
+# foreign private half.  Generation runs under umask 077 so the
+# private key is never briefly world-readable before the chmod.
+if [ -n "$PARENT" ] && [ -z "$LOCAL" ] \
+   && { [ ! -r "$PARENT_KEY" ] || [ ! -r "$PARENT_KEY.pub" ]; }; then
+  command -v ssh-keygen >/dev/null 2>&1 || {
+    echo "subhurd-add: ssh-keygen not found (needed to bootstrap $PARENT_KEY)" >&2; exit 1; }
+  # ssh-keygen refuses to overwrite an existing private half, so
+  # drop the orphan (partial-pair case) before generating; the
+  # full-pair case never reaches here (guard above).
+  [ -r "$PARENT_KEY" ] && rm -f "$PARENT_KEY"
+  # ecdsa-384 matches the guest image's authorized_keys type (and
+  # the p384 root key the harness uses); ed25519 fallback if the
+  # curve is unavailable in this OpenSSH build.
+  ( umask 077; timeout 20 ssh-keygen -q -t ecdsa -b 384 -N '' -f "$PARENT_KEY" -C subhurd-parent-fabric ) || \
+    ( umask 077; timeout 20 ssh-keygen -q -t ed25519 -N '' -f "$PARENT_KEY" -C subhurd-parent-fabric ) || {
+    echo "subhurd-add: failed to generate parent fabric key $PARENT_KEY" >&2; exit 1; }
+  chmod 0600 "$PARENT_KEY" || {
+    echo "subhurd-add: cannot tighten $PARENT_KEY to 0600" >&2; exit 1; }
+  # $HOME-relative (guest HOME=/root; host tests redirect HOME).
+  SSHDIR=${HOME:-/root}/.ssh
+  mkdir -p "$SSHDIR" 2>/dev/null || true
+  chmod 0700 "$SSHDIR" 2>/dev/null || true
+  _pub=$(cat "$PARENT_KEY.pub" 2>/dev/null) && [ -n "$_pub" ] || {
+    echo "subhurd-add: generated key has no public half at $PARENT_KEY.pub" >&2; exit 1; }
+  grep -Fq "$_pub" "$SSHDIR/authorized_keys" 2>/dev/null || printf '%s\n' "$_pub" >> "$SSHDIR/authorized_keys" || {
+    echo "subhurd-add: cannot authorize parent fabric key in $SSHDIR/authorized_keys" >&2; exit 1; }
+  chmod 0600 "$SSHDIR/authorized_keys" 2>/dev/null || true
+  unset _pub SSHDIR
+  echo "subhurd-add: generated parent fabric key $PARENT_KEY (authorized in authorized_keys)" >&2
+fi
 if [ -n "$LOCAL" ]; then
   # Parent-local prep: install the private gateway alias DIRECTLY
   # (this namespace IS the parent; no ssh loopback-to-self, which
@@ -624,6 +685,7 @@ if [ -n "$LOCAL" ]; then
   for i in $(seq 1 "$SSH_TIMEOUT"); do
     if timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
       echo "$NAME (parent-local under $PARENT, depth $DEPTH; login from inside $PARENT: ssh root@$IP)"
+note_stock_proc
       exit 0
     fi
     sleep 2
@@ -635,6 +697,7 @@ if [ -n "$PARENT" ]; then
   for i in $(seq 1 "$SSH_TIMEOUT"); do
     if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
       echo "ssh -p $PORT localhost (nested under $PARENT, depth $DEPTH)"
+note_stock_proc
       exit 0
     fi
     if timeout 15 ssh -i "$PARENT_KEY" -p "$PARENT_PORT" \
@@ -642,6 +705,7 @@ if [ -n "$PARENT" ]; then
         -o ConnectTimeout=5 -o BatchMode=yes root@127.0.0.1 \
         "timeout 5 bash -c \"exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 3 line <&3; case \\\$line in SSH-*) exit 0;; *) exit 1;; esac\"" >/dev/null 2>&1; then
       echo "$NAME nested under $PARENT (login from inside $PARENT: ssh root@$IP)"
+note_stock_proc
       exit 0
     fi
     sleep 2
@@ -653,6 +717,7 @@ for i in $(seq 1 "$SSH_TIMEOUT"); do
   if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null \
      || timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
     echo "ssh -p $PORT localhost"
+note_stock_proc
     exit 0
   fi
   sleep 1

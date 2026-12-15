@@ -107,7 +107,21 @@ ns_connect (const char *path)
       }
       if (connect (fd, (struct sockaddr *) &addr, sizeof addr) == 0)
 	return fd;
-      close (fd);
+      {
+	/* Fail fast on a refusal: the listener exists but is not
+	   accepting (boot died, or the socket is reached through an
+	   overlay that refuses the connection).  Retrying cannot
+	   distinguish "not bound yet" (ENOENT) from "bound but dead"
+	   and cost ~2.1 s of the 10 s top budget on every inside-
+	   parent fallthrough sample.  Other errors keep retrying. */
+	int saved = errno;
+	close (fd);
+	if (saved == ECONNREFUSED)
+	  {
+	    errno = saved;
+	    return -1;
+	  }
+      }
       if (tries < NS_RETRIES)
 	usleep (NS_RETRY_USEC);
     }

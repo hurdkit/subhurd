@@ -127,8 +127,10 @@ when the session ends or times out. Omit `-a`/`-p` to use the default
 | `SUBHURD_BOOTSTRAP` | `$SUBHURD_BASE/bootstrap.img` | `subhurd-boot` (bootstrap image) |
 | `SUBHURD_MAXSLOTS` | `63` | `subhurd-claim-slot` (via `subhurd-add`/`subhurd-clone`), `subhurd-gate`, `subhurd-config` (slot-edit range; ceiling 245) |
 | `SUBHURD_SSH_TIMEOUT` | `120` | `subhurd-add` (seconds to wait for sshd) |
-| `SUBHURD_PARENT_KEY` | `$BASE/parent.key` | `subhurd-add`, `subhurd-status` (nested prep/probe ssh key) |
+| `SUBHURD_PARENT_KEY` | `$BASE/parent.key` | `subhurd-add`, `subhurd-status`, `subhurd-top` (nested prep/probe ssh key; bootstrapped by `subhurd-add` on first nested use) |
 | `SUBHURD_PROC_NS_SOCK` | `$BASE/<NAME>/pids/proc-ns.sock` (set by `subhurd-boot`) | `boot` (patch 0003 listener; unset = no socket) |
+| `SUBHURD_NO_NS_SOCK` | unset | `subhurd-boot` (set = boot without the proc-ns socket capability) |
+| `SUBHURD_INSPECTION` | `auto` | `subhurd-top` (`ssh` forces the splice-ssh fallback; unknown values warn and mean `auto`) |
 | `SUBHURD_BOOT_TIMEOUT` | `60` | `subhurd-gate` (seconds to wait for sshd) |
 | `SUBHURD_PARKED_MEM_MB` | `256` | `subhurd-gate` (MiB budget per parked subhurd) |
 | `SUBHURD_BOOT` | `/var/lib/subhurds/bin/subhurd-boot` | `subhurd-gate -b` |
@@ -300,6 +302,11 @@ flowchart TB
   `--subhurd-root-port` forwarding, 0002 startup
   overlay-auth registration (cross-auth relay), 0003 boot
   namespace-port handoff for `subhurd-top`. See `patches/README`.
+- `proc` patches live ONLY in the standalone hkproc repo
+  (`~/src/hkproc`): `hurdkit-4/3p/hurd` is read-only for headers
+  and must not accumulate proc commits. Rebase hkproc by
+  re-copying pristine `proc/` from Hurd `origin/master` and
+  replaying its commits (see hkproc README).
 
 ## Prerequisites
 
@@ -307,7 +314,8 @@ flowchart TB
 
 - An `x86_64-gnu` cross toolchain (default: `$(HOME)/opt/x86_64-gnu`)
 - A local Hurd source tree for headers and libstore sources (default:
-  `$HURDKIT_DIR/3p/hurd`, read-only)
+  `$HURDKIT_DIR/3p/hurd`, read-only for proc; proc patches are
+  developed in hkproc, see Layout)
 - Host tools: `make`, `cc`, `sh`, `file`; for packaging: `dpkg-deb` and
   `dpkg --print-architecture`
 
@@ -529,12 +537,17 @@ flowchart LR
   (patch 0003:
   `boot` hands a `COPY_SEND` of its `task_notification_port` over
   `$BASE/<NAME>/pids/proc-ns.sock`, exported by `subhurd-boot` as
-  `SUBHURD_PROC_NS_SOCK`; works with the subhurd's sshd down) ->
-  proc task2proc relay (no-socket boots only; its apparent success
-  can be a top-census false positive -- stock `getallpids` ignores
-  its handle, so `(via top)` rows may be the *top-level* census
-  when boot happens to be top-known, hence ns first) -> one
-  bounded splice ssh inside. Headers say `(via top)`,
+  `SUBHURD_PROC_NS_SOCK`; works with the subhurd's sshd down, and
+  on stock proc too -- it is flavour-blind) ->
+  proc task2proc relay (no-socket boots only, and only when the
+  subhurd's proc is hkproc: `subhurd-init` records the flavour in
+  `/etc/subhurd-proc` each boot, and stock/unknown disables the
+  relay entirely because its apparent success can be a
+  top-census false positive -- stock `getallpids` ignores its
+  handle, so `(via top)` rows may be the *top-level* census when
+  boot happens to be top-known, hence ns first) -> one bounded
+  splice ssh inside (`SUBHURD_INSPECTION=ssh` forces this).
+  Headers say `(via top)`,
   `(via ns)`, or `(via ssh-fallback)`. Subhurd tasks are citizens
   of the subhurd proc server, so top-level `ps` alone never sees
   them. The socket right is a full Process-RPC capability into the
@@ -599,9 +612,12 @@ flowchart LR
   (`ssh root@<ip>` over the fabric) still works. Depth to 3 is
   supported (`10.0.(2+depth).x` fabrics); a nested child can
   itself be a parent. Prep needs the parent SSH key at
-  `$BASE/parent.key` (the harness key operators already use for
-  guest→subhurd logins; nested adds fail loudly without it, a
-  reachable ancestor chain, or the parent mux). Gate ephemerals
+  `$BASE/parent.key` (bootstrapped by `subhurd-add` itself on
+  first nested use -- generated ecdsa-384 and authorized in the
+  caller's `authorized_keys`, inherited by later-booted parents;
+  a parent already running needs a restart to pick up a newly
+  generated key. Nested adds still fail loudly without a
+  reachable ancestor chain or the parent mux). Gate ephemerals
   cannot be parents. A nested child whose ancestor chain is down
   is unreachable from the top level even though the child itself
   may be healthy behind its parent.
@@ -887,8 +903,12 @@ tcpsplice <target-ip:port>
 - Subhurd init wrapper, boot script, gatekeeper, TCP splice helper, and
   management scripts (add/del/list/diff over the upper store)
 - Per-subhurd resource sampling: `subhurd-status` resource fields,
-  `subhurd-top` + `subhurd-proc-list` (proc relay, patch-0003
-  namespace socket, splice-ssh fallback)
+  `subhurd-top` + `subhurd-proc-list` (proc relay on hkproc only,
+  patch-0003 namespace socket, splice-ssh fallback; stock proc
+  degrades to ns/ssh with a notice from `subhurd-add`)
+- hkproc proc hardening (standalone repo): bounded cross-namespace
+  relays with per-thread watchdog slots, capped abandon workers,
+  and a per-namespace cooldown so a wedged census fails fast
 - Installation layout and Debian packaging target
 
 ### Host-checked

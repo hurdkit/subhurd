@@ -344,7 +344,11 @@ fi
 # gate) because the socket carries a full Process-RPC capability --
 # boot's thread chmods again before bind as belt and braces.
 NS_SOCK=$REGISTRY_BASE/$NAME/pids/proc-ns.sock
-if [ ${#NS_SOCK} -lt 108 ]; then
+# SUBHURD_NO_NS_SOCK=1: run boot without the inspection socket
+# capability at all (deployment choice; sampling falls back).
+if [ -n "${SUBHURD_NO_NS_SOCK:-}" ]; then
+    unset SUBHURD_PROC_NS_SOCK
+elif [ ${#NS_SOCK} -lt 108 ]; then
     # Fail closed for the socket feature only: if pids/ cannot be
     # held at 0700, boot's thread refuses to listen anyway (patch
     # 0003), so exporting here would only advertise a dead path.
