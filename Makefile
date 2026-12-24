@@ -90,7 +90,7 @@ build/subhurd-overlay-mount: src/subhurd-overlay-mount.c | build
 	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lfshelp -lhurduser -lmachuser
 
 build/subhurd-proc-list: src/subhurd-proc-list.c | build
-	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lps -lhurduser -lmachuser
+	$(CC) $(CFLAGS) $(HFLAGS) -o $@ $< -lps -lihash -lshouldbeinlibc -lhurduser -lmachuser
 
 # subhurd-init talks to the exec server and the kernel directly
 # (exec_exec/task_create for the fresh-task /hurd/startup start), so it
