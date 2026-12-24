@@ -102,13 +102,14 @@ def main():
     # The hurdkit build bakes the host prefix into LIBEXECDIR strings;
     # the guest's /usr/libexec is the real location.  Shorter zero-
     # padded replacement (same-length rewrite keeps offsets valid).
+    # Skip a pair whose old string is absent: that hurdkit was
+    # configured with --libexecdir=/usr/libexec already.
     data = bytearray(open(st, "rb").read())
     for old, new in ((b"/home/chz/opt/x86_64-gnu/libexec/console-run", b"/usr/libexec/console-run"),
                      (b"/home/chz/opt/x86_64-gnu/libexec/runsystem", b"/usr/libexec/runsystem")):
         i = data.find(old)
         if i < 0:
-            print(f"error: {old!r} not found in startup.static", file=sys.stderr)
-            return 1
+            continue
         data[i:i+len(old)] = new + b"\x00" * (len(old) - len(new))
     tmpdir = tempfile.mkdtemp(prefix="subhurd-bootstrap-")
     fixed_startup = os.path.join(tmpdir, "startup.static")
