@@ -747,14 +747,17 @@ note_stock_proc
   echo "subhurd-add: $NAME sshd never answered (via parent $PARENT); run subhurd-del $NAME" >&2
   exit 1
 fi
-for i in $(seq 1 "$SSH_TIMEOUT"); do
-  if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null \
-     || timeout 3 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+# Shorter probe/read bounds keep the banner check responsive: the
+# splice accepts immediately, so a slow read timeout previously cost
+# up to ~4s of dead time between retries.
+for i in $(seq 1 $((SSH_TIMEOUT * 2))); do
+  if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; IFS= read -r -t 1 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null \
+     || timeout 2 bash -c "exec 3<>/dev/tcp/$IP/22; IFS= read -r -t 1 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
     echo "ssh -p $PORT localhost"
 note_stock_proc
     exit 0
   fi
-  sleep 1
+  sleep 0.5
 done
 echo "subhurd-add: $NAME sshd never answered; run subhurd-del $NAME" >&2
 exit 1

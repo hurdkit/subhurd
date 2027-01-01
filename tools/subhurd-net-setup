@@ -135,7 +135,11 @@ if [ -n "$APPLY" ]; then
     echo "Preserved pfinet flags: $OLDCmd"
     echo "Stopping sshd so the old pfinet can go away..."
     service ssh stop 2>&1 || true
-    sleep 1
+    # Poll for sshd to leave instead of a fixed sleep.
+    for _ in $(seq 1 10); do
+      ps -A 2>/dev/null | grep '[s]shd' >/dev/null || break
+      sleep 0.1
+    done
     # Record length guard: the long fsysopts-derived argv can ERANGE
     # ("Numerical result out of range") when written as the passive
     # translator xattr -- observed live after a mux swap, with the
@@ -188,7 +192,6 @@ if [ -n "$APPLY" ]; then
         echo "Undo path: $BASE/net-fallback.sh" >&2
         exit 1
     }
-    sleep 5
     PFNEW=$(ps -e -o pid,args 2>/dev/null | grep '[p]finet' | awk '{print $1}')
     if [ -z "$PFNEW" ]; then
         echo "ERROR: pfinet failed to start!" >&2
@@ -198,8 +201,16 @@ if [ -n "$APPLY" ]; then
     echo "New pfinet running (PID $PFNEW)"
     # fsysopts concatenates chief+active records (the orphan is
     # still listed there), so verify on live process argv instead:
-    # at least one pfinet must name the mux port.
-    LIVEARGS=$(ps -e -o pid,args 2>/dev/null | grep '[/]hurd/pfinet')
+    # at least one pfinet must name the mux port.  Poll rather than
+    # assuming a fixed 5s grace period.
+    LIVEARGS=""
+    for _ in $(seq 1 50); do
+      LIVEARGS=$(ps -e -o pid,args 2>/dev/null | grep '[/]hurd/pfinet')
+      case "$LIVEARGS" in
+          *"--interface=/dev/eth0m/0"*) break ;;
+      esac
+      sleep 0.2
+    done
     case "$LIVEARGS" in
         *"--interface=/dev/eth0m/0"*) ;;
         *)
@@ -207,7 +218,15 @@ if [ -n "$APPLY" ]; then
             echo "Undo path: $BASE/net-fallback.sh" >&2
             exit 1 ;;
     esac
-    if ping -c2 -W3 10.0.2.2 >/dev/null 2>&1; then
+    GATEWAY_OK=
+    for _ in $(seq 1 20); do
+      if ping -c1 -W1 10.0.2.2 >/dev/null 2>&1; then
+        GATEWAY_OK=1
+        break
+      fi
+      sleep 0.2
+    done
+    if [ -n "$GATEWAY_OK" ]; then
         echo "GATEWAY_OK"
     else
         echo "GATEWAY_FAIL" >&2
@@ -215,7 +234,14 @@ if [ -n "$APPLY" ]; then
         exit 1
     fi
     service ssh start 2>&1 || true
-    sleep 2
+    # Poll for sshd's banner instead of a fixed sleep; the caller's
+    # NET_RC only means the network is ready, so bounded and best-effort.
+    for _ in $(seq 1 40); do
+      if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/22; IFS= read -r -t 2 line <&3; case \$line in SSH-*) exit 0;; *) exit 1;; esac" 2>/dev/null; then
+        break
+      fi
+      sleep 0.25
+    done
     echo "pfinet re-point applied; top-level network on /dev/eth0m/0."
     exit 0
 fi
